@@ -23,7 +23,7 @@ from services.research_helper import deduplicate_records
 logger = logging.getLogger("google-login-api.report-extractor")
 
 EXCEL_REQUEST_RE = re.compile(
-    r"\b(excel|xlsx|spreadsheet|workbook)\b|\b(prepare|create|generate|build|export)\s+(?:an?\s+|the\s+)?report\b",
+    r"\b(excel|xlsx|spreadsheet|workbook|reports?)\b",
     re.IGNORECASE,
 )
 

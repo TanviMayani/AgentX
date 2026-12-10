@@ -142,6 +142,20 @@ def _strip_code_fences(text: str) -> str:
     return cleaned.strip()
 
 
+def strip_playwright_boilerplate(text: str) -> str:
+    """Remove Playwright code/header wrappers so Qwen sees actual webpage content."""
+    if not text:
+        return ""
+    cleaned = re.sub(
+        r"###\s*Ran Playwright code\s*```[\s\S]*?```\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"###\s*Events[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def extract_form_elements_from_snapshot(snapshot_text: str) -> list[dict[str, str]]:
     """
     Extract form input/select/button elements with their Playwright ref IDs from
@@ -275,13 +289,22 @@ def extract_page_records(
 
     norm_page_url = normalize_url(page_url) or page_url
     available_links = (discovered_links or [])[:15]
+    cleaned_snapshot = strip_playwright_boilerplate(snapshot_text) or snapshot_text
+
+    preferred_fields: list[str] = []
+    for existing in existing_records or []:
+        if isinstance(existing, dict):
+            for key in existing.keys():
+                if key not in preferred_fields:
+                    preferred_fields.append(key)
 
     system_prompt = (
         "You are AgentX's dynamic information extractor.\n"
         "Given the user's research task and ONE webpage's snapshot, extract relevant structured records.\n"
         "Rules (STRICT):\n"
-        "- Choose field names dynamically that fit the task (do NOT hardcode unrelated fields).\n"
-        "- Extract ONLY facts explicitly visible in the snapshot.\n"
+        "- If `preferred_schema_fields` is non-empty, reuse those exact column names so records align across pages.\n"
+        "- Otherwise choose concise, clear field names that fit the task.\n"
+        "- Extract ONLY real facts explicitly visible in the snapshot; ignore cookie notices, navigation menus, and ads.\n"
         "- If a field is missing from the page, use empty string \"\" — NEVER invent or guess values.\n"
         "- Every record MUST include \"source_url\" set to the provided page_url.\n"
         "- If the task asks to follow links, paginate, or collect across pages and relevant unvisited links exist in discovered_links, include up to 3 relevant URLs in relevant_next_urls.\n"
@@ -299,7 +322,8 @@ def extract_page_records(
         {
             "task": task_description,
             "page_url": norm_page_url,
-            "snapshot": snapshot_text[:3500],
+            "preferred_schema_fields": preferred_fields,
+            "snapshot": cleaned_snapshot[:7000],
             "discovered_links": available_links,
             "records_collected_so_far": len(existing_records or []),
         },

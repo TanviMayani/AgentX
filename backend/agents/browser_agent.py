@@ -63,6 +63,7 @@ from services.research_helper import (
     is_multi_page_research_task,
     next_unvisited_candidate,
     normalize_url,
+    strip_playwright_boilerplate,
 )
 from services.search_service import (
     extract_verified_emails_from_text,
@@ -799,7 +800,11 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
         }
 
     has_snapshot = any(
-        obs.get("success") and obs.get("tool_name") == "browser_snapshot"
+        obs.get("success")
+        and (
+            obs.get("tool_name") == "browser_snapshot"
+            or _has_inline_snapshot(obs.get("content", ""))
+        )
         for obs in state.get("observations", [])
     )
     task_requests_interaction = bool(INTERACTIVE_TASK_RE.search(state["task"]))
@@ -1462,6 +1467,106 @@ async def action_node(
         }
 
 
+def _has_inline_snapshot(content: str) -> bool:
+    """Return True when tool output already contains an embedded YAML snapshot."""
+    if not content:
+        return False
+    yaml_match = re.search(
+        r"###\s*Snapshot\s*```ya?ml\s*([\s\S]+?)```",
+        content,
+        re.IGNORECASE,
+    )
+    return bool(yaml_match and len(yaml_match.group(1).strip()) >= 80)
+
+
+def _apply_snapshot_intelligence(
+    *,
+    state: ExecutionState,
+    content: str,
+    current_url: str | None,
+    discovered_links: list[dict[str, str]],
+    form_elements: list[dict[str, str]],
+    extracted_records: list[dict[str, Any]],
+    candidate_urls: list[str],
+    pages_visited: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """
+    Extract links, form elements, and structured research records from page snapshot text.
+    Returns `(updated_extracted_records, optional_login_action)`.
+    """
+    page_links = extract_links_from_snapshot(content, base_url=current_url)
+    seen_link_urls = {d["url"] for d in discovered_links}
+    for link in page_links:
+        if link["url"] not in seen_link_urls:
+            discovered_links.append(link)
+            seen_link_urls.add(link["url"])
+
+    new_form_elements = extract_form_elements_from_snapshot(content)
+    existing_refs = {e.get("ref") for e in form_elements if e.get("ref")}
+    for fe in new_form_elements:
+        if fe.get("ref") and fe["ref"] not in existing_refs:
+            form_elements.append(fe)
+            existing_refs.add(fe["ref"])
+
+    if new_form_elements and LOGIN_PATTERN.search(state["task"]):
+        first_input = next(
+            (e for e in new_form_elements if e.get("type") == "input"),
+            None,
+        )
+        if first_input:
+            username_match = re.search(
+                r"username\s+(?:is\s+)?(\S+)", state["task"], re.IGNORECASE
+            )
+            credential_value = (
+                username_match.group(1)
+                if username_match
+                else first_input.get("description", "")[:50]
+            )
+            return extracted_records, {
+                "ref": first_input["ref"],
+                "value": credential_value,
+            }
+
+    if (
+        is_multi_page_research_task(state["task"])
+        or is_excel_report_requested(state["task"])
+        or is_email_workflow_requested(state["task"])
+    ):
+        extraction = extract_page_records(
+            task_description=state["task"],
+            page_url=current_url or "",
+            snapshot_text=content,
+            discovered_links=page_links,
+            existing_records=extracted_records,
+        )
+        observed_emails = extract_verified_emails_from_text(content)
+        page_recs = list(extraction.get("records", []))
+        if observed_emails and page_recs:
+            for rec in page_recs:
+                if not rec.get("contact_email"):
+                    rec["contact_email"] = observed_emails[0]
+        elif observed_emails and not page_recs:
+            page_recs = [
+                {
+                    "contact_email": observed_emails[0],
+                    "source_url": current_url or "",
+                }
+            ]
+        extracted_records = deduplicate_records(extracted_records + page_recs)
+
+        if is_multi_page_research_task(state["task"]) and not extraction.get(
+            "enough_information"
+        ):
+            for next_url in extraction.get("relevant_next_urls", []):
+                if (
+                    not is_duplicate_url(next_url, pages_visited)
+                    and not is_duplicate_url(next_url, candidate_urls)
+                ):
+                    candidate_urls.append(next_url)
+
+    return extracted_records, None
+
+
 def observation_node(state: ExecutionState) -> dict[str, Any]:
     """
     Observation Node:
@@ -1539,64 +1644,44 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
 
         if success and norm_target:
             current_url = norm_target
-            needs_snapshot = True
             if norm_target not in pages_visited:
                 pages_visited.append(norm_target)
             candidate_urls = [
                 u for u in candidate_urls if normalize_url(u) != norm_target
             ]
-        else:
-            needs_snapshot = False
-            candidate_urls = [
-                u
-                for u in candidate_urls
-                if normalize_url(u) != norm_target and u != raw_target
-            ]
-    elif tool_name == "browser_snapshot":
-        step_desc = f"Run browser_snapshot: {reason}"
-        obs["source_url"] = current_url or ""
-        needs_snapshot = False
-
-        if success and content.strip():
-            page_links = extract_links_from_snapshot(content, base_url=current_url)
-            seen_link_urls = {d["url"] for d in discovered_links}
-            for link in page_links:
-                if link["url"] not in seen_link_urls:
-                    discovered_links.append(link)
-                    seen_link_urls.add(link["url"])
-
-            # Extract form input/select/button elements with ref IDs for precise targeting.
-            new_form_elements = extract_form_elements_from_snapshot(content)
-            existing_refs = {e.get("ref") for e in form_elements if e.get("ref")}
-            for fe in new_form_elements:
-                if fe.get("ref") and fe["ref"] not in existing_refs:
-                    form_elements.append(fe)
-                    existing_refs.add(fe["ref"])
-
-            # If this is a login/credential task and we found form input elements,
-            # directly propose browser_type for the first input field so Qwen doesn't
-            # skip straight to verification without attempting to type credentials.
-            if new_form_elements and LOGIN_PATTERN.search(state["task"]):
-                first_input = next(
-                    (e for e in new_form_elements if e.get("type") == "input"),
-                    None,
+            if _is_access_blocked_snapshot(content):
+                success = False
+                error_type = "access_blocked"
+                content = "Website blocked automated browsing (HTTP 403 / anti-bot check); skipping to next source."
+                obs["success"] = False
+                obs["error_type"] = error_type
+                obs["content"] = content
+                needs_snapshot = False
+            elif _has_inline_snapshot(content):
+                needs_snapshot = False
+                extracted_records, login_action = _apply_snapshot_intelligence(
+                    state=state,
+                    content=content,
+                    current_url=current_url,
+                    discovered_links=discovered_links,
+                    form_elements=form_elements,
+                    extracted_records=extracted_records,
+                    candidate_urls=candidate_urls,
+                    pages_visited=pages_visited,
                 )
-                if first_input:
-                    # Extract credential values from task text.
-                    username_match = re.search(
-                        r"username\s+(?:is\s+)?(\S+)", state["task"], re.IGNORECASE
-                    )
-                    password_match = re.search(
-                        r"password\s+(?:is\s+)?(\S+)", state["task"], re.IGNORECASE
-                    )
-                    credential_value = (
-                        username_match.group(1)
-                        if username_match
-                        else first_input.get("description", "")[:50]
+                if login_action is not None:
+                    observations.append(obs)
+                    executed_steps.append(
+                        {
+                            "step_number": step_num,
+                            "description": step_desc,
+                            "status": "completed",
+                            "result": content[:3000],
+                        }
                     )
                     return {
                         **_sync_subtask_tracking(subtasks),
-                        "current_action": f"Proposing credential entry on field {first_input['ref']}",
+                        "current_action": f"Proposing credential entry on field {login_action['ref']}",
                         "current_url": current_url,
                         "needs_snapshot": False,
                         "needs_replan": False,
@@ -1614,51 +1699,81 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
                         "pending_action": {
                             "tool_name": "browser_type",
                             "arguments": {
-                                "target": first_input["ref"],
-                                "text": credential_value,
+                                "target": login_action["ref"],
+                                "text": login_action["value"],
                             },
                             "reason": "Enter username/credential into detected input field.",
                             "is_approved": False,
                         },
                     }
-
-            # Dynamically extract structured records with source_url when researching.
-            if is_multi_page_research_task(state["task"]) or is_excel_report_requested(
-                state["task"]
-            ) or is_email_workflow_requested(state["task"]):
-                extraction = extract_page_records(
-                    task_description=state["task"],
-                    page_url=current_url or "",
-                    snapshot_text=content,
-                    discovered_links=page_links,
-                    existing_records=extracted_records,
+                subtasks = _update_next_subtask_status(
+                    subtasks,
+                    kind="browser",
+                    new_status="completed",
+                    result_note=f"Navigated & captured {current_url}.",
                 )
-                observed_emails = extract_verified_emails_from_text(content)
-                page_recs = list(extraction.get("records", []))
-                if observed_emails and page_recs:
-                    for rec in page_recs:
-                        if not rec.get("contact_email"):
-                            rec["contact_email"] = observed_emails[0]
-                elif observed_emails and not page_recs:
-                    page_recs = [
-                        {
-                            "contact_email": observed_emails[0],
-                            "source_url": current_url or "",
-                        }
-                    ]
-                extracted_records = deduplicate_records(
-                    extracted_records + page_recs
-                )
+            else:
+                needs_snapshot = True
+        else:
+            needs_snapshot = False
+            candidate_urls = [
+                u
+                for u in candidate_urls
+                if normalize_url(u) != norm_target and u != raw_target
+            ]
+    elif tool_name == "browser_snapshot":
+        step_desc = f"Run browser_snapshot: {reason}"
+        obs["source_url"] = current_url or ""
+        needs_snapshot = False
 
-                if is_multi_page_research_task(state["task"]) and not extraction.get(
-                    "enough_information"
-                ):
-                    for next_url in extraction.get("relevant_next_urls", []):
-                        if (
-                            not is_duplicate_url(next_url, pages_visited)
-                            and not is_duplicate_url(next_url, candidate_urls)
-                        ):
-                            candidate_urls.append(next_url)
+        if success and content.strip():
+            extracted_records, login_action = _apply_snapshot_intelligence(
+                state=state,
+                content=content,
+                current_url=current_url,
+                discovered_links=discovered_links,
+                form_elements=form_elements,
+                extracted_records=extracted_records,
+                candidate_urls=candidate_urls,
+                pages_visited=pages_visited,
+            )
+            if login_action is not None:
+                observations.append(obs)
+                executed_steps.append(
+                    {
+                        "step_number": step_num,
+                        "description": step_desc,
+                        "status": "completed",
+                        "result": content[:3000],
+                    }
+                )
+                return {
+                    **_sync_subtask_tracking(subtasks),
+                    "current_action": f"Proposing credential entry on field {login_action['ref']}",
+                    "current_url": current_url,
+                    "needs_snapshot": False,
+                    "needs_replan": False,
+                    "last_failure_reason": None,
+                    "pages_visited": pages_visited,
+                    "candidate_urls": candidate_urls,
+                    "discovered_links": discovered_links,
+                    "form_elements": form_elements,
+                    "extracted_records": extracted_records,
+                    "recovery_events": recovery_events,
+                    "observations": observations,
+                    "executed_steps": executed_steps,
+                    "retry_count": 0,
+                    "next_decision": "call_tool",
+                    "pending_action": {
+                        "tool_name": "browser_type",
+                        "arguments": {
+                            "target": login_action["ref"],
+                            "text": login_action["value"],
+                        },
+                        "reason": "Enter username/credential into detected input field.",
+                        "is_approved": False,
+                    },
+                }
 
             subtasks = _update_next_subtask_status(
                 subtasks,
@@ -1865,7 +1980,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
         {
             "tool_name": obs["tool_name"],
             "source_url": obs.get("source_url") or (obs.get("arguments") or {}).get("url") or "",
-            "content": obs["content"][:2200],
+            "content": (strip_playwright_boilerplate(obs["content"]) or obs["content"])[:4000],
         }
         for obs in successful_obs[-6:]
     ]
@@ -2134,6 +2249,7 @@ def email_draft_node(state: ExecutionState) -> dict[str, Any]:
         user_row = db.query(DBUser).filter(DBUser.id == user_id).first()
         sender_name = user_row.name if user_row else "AgentX User"
 
+        report_filename = (state.get("generated_report") or {}).get("filename")
         drafts = recommend_and_generate_email_drafts(
             db,
             user_id=user_id,
@@ -2143,9 +2259,10 @@ def email_draft_node(state: ExecutionState) -> dict[str, Any]:
             observations=list(state.get("observations") or []),
             user_memories=list(state.get("user_memories") or []),
             sender_name=sender_name,
+            attachment_filename=report_filename,
         )
         draft_summaries = [
-            serialize_email_draft(d, db)
+            serialize_email_draft(d, db, attachment_filename=report_filename)
             for d in drafts
         ]
         if not draft_summaries:

@@ -1024,6 +1024,7 @@ def recommend_and_generate_email_drafts(
     observations: list[dict[str, Any]],
     user_memories: list[dict[str, Any]] | None = None,
     sender_name: str = "AgentX User",
+    attachment_filename: str | None = None,
 ) -> list[EmailDraft]:
     """
     Use Qwen 2.5 7B to recommend recipients from VERIFIED emails observed in page
@@ -1057,14 +1058,21 @@ def recommend_and_generate_email_drafts(
 
     is_research_email = bool(extracted_records or observed_chunks)
     if is_research_email:
+        report_instruction = (
+            f"- An Excel report ('{attachment_filename}') is ready to be attached automatically — summarize the key findings cleanly in the email body and mention the attached Excel report.\n"
+            if attachment_filename
+            else "- Summarize the key findings clearly in the email body when sharing research results.\n"
+        )
         system_prompt = (
             "You are AgentX's Email & Outreach Drafter.\n"
             "Prepare 1 to 3 personalized email drafts based strictly on the task, observed research records, "
             "and verified contact emails found on visited pages or explicitly given in the task.\n"
             "STRICT RULES:\n"
+            "- If explicit recipient email(s) are provided in the task prompt (such as sending a report to someone), write 1 clear summary email addressed to that exact recipient.\n"
             "- ONLY use `recipient_email` values present in `verified_observed_emails`.\n"
             "- NEVER invent or guess an email address! If no verified email exists in `verified_observed_emails`, set `recipient_email` to \"\" and explain honestly in `selection_reason`.\n"
-            "- NEVER fabricate user degrees, resumes, companies worked at, or fake achievements; use only `sender_name` and `user_context`.\n"
+            + report_instruction
+            + "- NEVER fabricate user degrees, resumes, companies worked at, or fake achievements; use only `sender_name` and `user_context`.\n"
             "Respond ONLY with valid JSON:\n"
             '{"drafts": [{"company_name": "...", "recipient_email": "", "cc_emails": "", "bcc_emails": "", "subject": "...", "body": "...", "selection_reason": "...", "source_url": "..."}]}'
         )
@@ -1086,6 +1094,7 @@ def recommend_and_generate_email_drafts(
             "sender_name": sender_name,
             "user_context": [m.get("memory", "") for m in (user_memories or [])],
             "verified_observed_emails": verified_emails,
+            "attached_excel_report": attachment_filename or "",
             "extracted_records": extracted_records[:10],
         },
         ensure_ascii=False,

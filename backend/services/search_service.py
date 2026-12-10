@@ -48,14 +48,15 @@ def _strip_code_fences(text: str) -> str:
 def clean_search_query(task_description: str) -> str:
     """Distill a verbose task instruction into a focused web search query."""
     cleaned = " ".join((task_description or "").split()).strip()
+    cleaned = EMAIL_EXTRACT_RE.sub("", cleaned)
     cleaned = re.sub(
-        r"\b(and\s+)?(create|prepare|generate|build|export)\s+(an?\s+)?(excel|xlsx|spreadsheet|report)\b",
+        r"\b(and\s+)?(create|prepare|generate|build|export|make)\s+(an?\s+)?(detailed\s+)?(excel|xlsx|spreadsheet|report)\b",
         "",
         cleaned,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"\b(and\s+)?(prepare|draft|send)\s+(personalized\s+)?(application\s+)?emails?\b",
+        r"\b(and\s+)?(send|mail|email|forward|share|deliver|draft|prepare)\s+(it|this|that|the\s+report|personalized\s+emails?|application\s+emails?|emails?)?\s*(to|with)?\b",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -66,10 +67,28 @@ def clean_search_query(task_description: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"^\s*(search\s+for|search|find|look\s+up)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*(search\s+for|search|find\s+out|find|look\s+up)\s+", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"[,;]+", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .;")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .;-")
     return (cleaned or task_description)[:180]
+
+
+LOW_PRIORITY_BOT_DOMAINS: tuple[str, ...] = (
+    "indeed.com",
+    "in.indeed.com",
+    "linkedin.com",
+    "glassdoor.com",
+    "glassdoor.co.in",
+    "naukri.com",
+    "ambitionbox.com",
+    "monster.com",
+    "ziprecruiter.com",
+)
+
+
+def _is_likely_bot_walled_url(url: str) -> bool:
+    lowered = (url or "").lower()
+    return any(domain in lowered for domain in LOW_PRIORITY_BOT_DOMAINS)
 
 
 SEARCH_BACKENDS: tuple[str, ...] = (
@@ -116,6 +135,8 @@ def _filter_verified_hits(raw_hits: list[dict[str, Any]]) -> list[dict[str, str]
                 "description": description,
             }
         )
+    # Prefer open-access public pages over strict anti-bot aggregators while keeping fallbacks.
+    verified_results.sort(key=lambda item: _is_likely_bot_walled_url(item["url"]))
     return verified_results
 
 
@@ -224,6 +245,7 @@ def select_relevant_search_results(
         system_prompt = (
             "You are AgentX's Search Result Selector.\n"
             "Select up to the requested number of most relevant URLs strictly from `verified_results`.\n"
+            "Prefer open-access articles, official company pages, career pages, and public guides over login/bot-blocked sites (like Indeed, LinkedIn, Glassdoor, Naukri) when good open sources exist.\n"
             "Respond ONLY with valid JSON matching:\n"
             '{"selected_urls": ["https://..."], "rationale": "short reason"}\n'
             "STRICT RULE: Only return exact URLs copied from `verified_results`. Never invent URLs."
