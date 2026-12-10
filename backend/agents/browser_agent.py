@@ -55,6 +55,7 @@ from services.research_helper import (
     DEFAULT_MAX_PAGES,
     MAX_ALLOWED_PAGES,
     deduplicate_records,
+    extract_form_elements_from_snapshot,
     extract_links_from_snapshot,
     extract_page_records,
     extract_urls_from_text,
@@ -99,8 +100,6 @@ BLOCKED_PAGE_RE = re.compile(
 
 # Explicit sensitive intent patterns that require human approval.
 SENSITIVE_ACTION_PATTERNS: tuple[tuple[str, str, str], ...] = (
-    ("enter_credentials", r"\b(password|passcode|pin|secret|credential|otp)\b", "entering credentials or sensitive information"),
-    ("account_login", r"\b(log\s*in|login|sign\s*in|authenticate)\b", "logging into an account"),
     ("submit_form", r"\b(submit|fill\s+out|fill\s+in)\b.*\b(form|application|checkout)\b", "submitting a form or application"),
     ("publish_content", r"\b(publish|post)\b.*\b(article|blog|comment|content|tweet)\b", "publishing external content"),
     ("make_purchase", r"\b(buy|purchase|order|checkout|pay|payment|transfer\s+money)\b", "making a purchase or payment"),
@@ -129,9 +128,22 @@ WEB_OR_EXCEL_NEEDED_RE = re.compile(
 )
 
 
+LOGIN_PATTERN = re.compile(
+    r"\b(password|login|sign\s*in|signin|authenticate|credential|username|user\s*name)\b",
+    re.IGNORECASE,
+)
+
+
 def is_email_workflow_requested(task_text: str) -> bool:
-    """Return True when the task explicitly asks to prepare, compose, or send emails."""
+    """Return True when the task explicitly asks to prepare, compose, or send emails.
+
+    Tasks that are clearly login/authentication flows (contain password, login,
+    sign in, credentials, etc.) are NOT treated as email workflows even if they
+    mention an email address — that address is likely a username, not a recipient.
+    """
     text = task_text or ""
+    if LOGIN_PATTERN.search(text):
+        return False
     if EMAIL_TASK_RE.search(text):
         return True
     # Any task containing a valid recipient email address plus a send/forward/to verb expects email drafting.
@@ -197,6 +209,7 @@ class ExecutionState(TypedDict):
     failed_urls: list[str]
     candidate_urls: list[str]
     discovered_links: list[dict[str, str]]
+    form_elements: list[dict[str, str]]
     extracted_records: list[dict[str, Any]]
     recovery_events: list[dict[str, Any]]
     limit_reached_reason: str | None
@@ -882,13 +895,16 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
         "1. Safe read/navigation tools (allowed_tools: browser_navigate, browser_snapshot, browser_navigate_back, browser_press_key [scroll keys], browser_wait_for, browser_find) — run without approval.\n"
         "2. Interactive tools (approval_gated_tools: browser_click, browser_hover, browser_select_option, browser_type) — ALWAYS require human approval (decision='approval_required').\n\n"
         "Decision Rules (STRICT):\n"
-        "- NEVER attempt form submissions, logins, passwords, purchases, or emails automatically.\n"
+        "- NEVER execute form submissions, logins, passwords, purchases, or emails WITHOUT explicit human approval.\n"
+        "- If the user's task explicitly asks to log in, fill a form, select an option, or type credentials, propose the corresponding approval_gated_tool (browser_type / browser_select_option / browser_click) with decision='approval_required' — the human will approve or reject.\n"
         "- NEVER navigate to a URL already listed in pages_visited or failed_urls.\n"
         "- If unvisited_candidate_urls is non-empty and pages_visited < max_pages, call 'browser_navigate' with the next unvisited URL.\n"
         "- If all useful research pages were visited & snapshotted (or previous URL failed with no safe alternative), return decision='finish'.\n"
-        "- ONLY if the user's task explicitly asks to click/select/hover a button or element, propose that approval_gated_tool with decision='approval_required'.\n"
         "- Excel report generation runs automatically after decision='finish'; NEVER return approval_required just for Excel.\n"
-        "- Always set 'arguments' to a JSON object (never null).\n\n"
+        "- Always set 'arguments' to a JSON object (never null).\n"
+        "- ELEMENT REFERENCES: When calling 'browser_type' or 'browser_select_option', use the exact 'ref' value from `form_elements` (e.g. \"e27\") as the element target. NEVER use descriptive names like \"username\" or \"role\" — they will not match. The `form_elements` list contains {ref, type, description} for every input/select/button found on the current page.\n"
+        "- For 'browser_type', arguments should be {\"target\": \"<ref_id>\", \"text\": \"<value>\"}.\n"
+        "- For 'browser_select_option', arguments should be {\"target\": \"<ref_id>\", \"option\": \"<visible text>\"}.\n\n"
         "Respond ONLY with valid JSON matching:\n"
         "{\n"
         '  "decision": "call_tool" | "finish" | "approval_required",\n'
@@ -897,6 +913,16 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
         '  "reason": "brief reason"\n'
         "}"
     )
+
+    form_elements = state.get("form_elements") or []
+    form_summary = [
+        {
+            "ref": fe.get("ref", ""),
+            "type": fe.get("type", ""),
+            "description": (fe.get("description") or "")[:200],
+        }
+        for fe in form_elements[:30]
+    ]
 
     user_prompt = json.dumps(
         {
@@ -918,6 +944,7 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
             "max_operations": state["max_operations"],
             "extracted_records_count": len(state.get("extracted_records") or []),
             "recent_observations": observations_summary,
+            "form_elements": form_summary,
         },
         ensure_ascii=False,
     )
@@ -1449,6 +1476,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
     failed_urls = list(state.get("failed_urls") or [])
     candidate_urls = list(state.get("candidate_urls") or [])
     discovered_links = list(state.get("discovered_links") or [])
+    form_elements = list(state.get("form_elements") or [])
     extracted_records = list(state.get("extracted_records") or [])
     recovery_events = list(state.get("recovery_events") or [])
     subtasks = [dict(st) for st in (state.get("subtasks") or [])]
@@ -1465,6 +1493,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
         return {
             "observations": observations,
             "executed_steps": executed_steps,
+            "form_elements": form_elements,
             "next_decision": "approval_required",
             "current_action": f"Awaiting human approval ({tool_name})",
             "approval_reason": content,
@@ -1535,6 +1564,63 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
                 if link["url"] not in seen_link_urls:
                     discovered_links.append(link)
                     seen_link_urls.add(link["url"])
+
+            # Extract form input/select/button elements with ref IDs for precise targeting.
+            new_form_elements = extract_form_elements_from_snapshot(content)
+            existing_refs = {e.get("ref") for e in form_elements if e.get("ref")}
+            for fe in new_form_elements:
+                if fe.get("ref") and fe["ref"] not in existing_refs:
+                    form_elements.append(fe)
+                    existing_refs.add(fe["ref"])
+
+            # If this is a login/credential task and we found form input elements,
+            # directly propose browser_type for the first input field so Qwen doesn't
+            # skip straight to verification without attempting to type credentials.
+            if new_form_elements and LOGIN_PATTERN.search(state["task"]):
+                first_input = next(
+                    (e for e in new_form_elements if e.get("type") == "input"),
+                    None,
+                )
+                if first_input:
+                    # Extract credential values from task text.
+                    username_match = re.search(
+                        r"username\s+(?:is\s+)?(\S+)", state["task"], re.IGNORECASE
+                    )
+                    password_match = re.search(
+                        r"password\s+(?:is\s+)?(\S+)", state["task"], re.IGNORECASE
+                    )
+                    credential_value = (
+                        username_match.group(1)
+                        if username_match
+                        else first_input.get("description", "")[:50]
+                    )
+                    return {
+                        **_sync_subtask_tracking(subtasks),
+                        "current_action": f"Proposing credential entry on field {first_input['ref']}",
+                        "current_url": current_url,
+                        "needs_snapshot": False,
+                        "needs_replan": False,
+                        "last_failure_reason": None,
+                        "pages_visited": pages_visited,
+                        "candidate_urls": candidate_urls,
+                        "discovered_links": discovered_links,
+                        "form_elements": form_elements,
+                        "extracted_records": extracted_records,
+                        "recovery_events": recovery_events,
+                        "observations": observations,
+                        "executed_steps": executed_steps,
+                        "retry_count": 0,
+                        "next_decision": "call_tool",
+                        "pending_action": {
+                            "tool_name": "browser_type",
+                            "arguments": {
+                                "target": first_input["ref"],
+                                "text": credential_value,
+                            },
+                            "reason": "Enter username/credential into detected input field.",
+                            "is_approved": False,
+                        },
+                    }
 
             # Dynamically extract structured records with source_url when researching.
             if is_multi_page_research_task(state["task"]) or is_excel_report_requested(
@@ -1632,6 +1718,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
                 "pages_visited": pages_visited,
                 "candidate_urls": candidate_urls,
                 "discovered_links": discovered_links,
+                "form_elements": form_elements,
                 "extracted_records": extracted_records,
                 "recovery_events": recovery_events,
                 "observations": observations,
@@ -1693,6 +1780,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
             "failed_urls": failed_urls,
             "candidate_urls": candidate_urls,
             "discovered_links": discovered_links,
+            "form_elements": form_elements,
             "extracted_records": extracted_records,
             "recovery_events": recovery_events,
             "retry_count": 0,
@@ -1711,6 +1799,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
         "pages_visited": pages_visited,
         "candidate_urls": candidate_urls,
         "discovered_links": discovered_links,
+        "form_elements": form_elements,
         "extracted_records": extracted_records,
         "recovery_events": recovery_events,
         "retry_count": 0,
@@ -1733,6 +1822,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
     if is_direct_compose_only_email_task(state["task"]) and not successful_obs:
         ready_msg = "Direct email compose task understood; generating editable email draft for your approval."
         checks["output_matches_request"] = True
+        subtasks = [{**st, "requires_browser": False} for st in subtasks]
         return {
             **_sync_subtask_tracking(subtasks),
             "current_action": "Preparing email draft",
@@ -2012,6 +2102,21 @@ def email_draft_node(state: ExecutionState) -> dict[str, Any]:
     explicit user review & confirmation — NEVER sends emails automatically.
     """
     if state.get("final_status") not in ("completed", "partial") or not state.get("email_requested"):
+        return {"generated_email_drafts": []}
+
+    # Do not generate email drafts when browser subtasks are incomplete —
+    # the task likely needs web interaction first (e.g. login), not email.
+    subtasks = list(state.get("subtasks") or [])
+    incomplete_browser = [
+        st for st in subtasks
+        if st.get("requires_browser") and st.get("status") not in ("completed", "failed")
+    ]
+    successful_obs = [o for o in state.get("observations", []) if o.get("success")]
+    if (
+        incomplete_browser
+        and not successful_obs
+        and not is_direct_compose_only_email_task(state["task"])
+    ):
         return {"generated_email_drafts": []}
 
     user_id = state.get("user_id")
@@ -2334,6 +2439,7 @@ async def _run_browser_execution_async(
             "failed_urls": [],
             "candidate_urls": [],
             "discovered_links": [],
+            "form_elements": [],
             "extracted_records": [],
             "recovery_events": [],
             "limit_reached_reason": None,

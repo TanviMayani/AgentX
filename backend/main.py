@@ -299,6 +299,14 @@ def get_current_user(
     return user
 
 
+class _SuppressProbeAccessLogsFilter(logging.Filter):
+    """Hide repetitive external scanner probes (/health, /v1/models) from console logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return '"GET /v1/models ' not in msg and '"GET /health ' not in msg
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Run startup checks and ensure database tables exist."""
@@ -336,6 +344,10 @@ async def lifespan(app: FastAPI):
             type(exc).__name__,
         )
 
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _SuppressProbeAccessLogsFilter) for f in access_logger.filters):
+        access_logger.addFilter(_SuppressProbeAccessLogsFilter())
+
     yield
     logger.info("Shutting down Google Login API.")
 
@@ -360,6 +372,7 @@ app.add_middleware(
 
 
 @app.get("/")
+@app.get("/health")
 def health_check():
     """Simple health check endpoint."""
     return {"status": "ok", "message": "Google Login API is running"}
@@ -971,6 +984,28 @@ def _build_execution_response(
     pending_subtasks = list(state_source.get("pending_subtasks") or [])
     failed_subtasks = list(state_source.get("failed_subtasks") or [])
     current_action = state_source.get("current_action")
+
+    # Reconcile checkpoint telemetry with live DB task.status after inline email send/discard.
+    if task.status == "completed":
+        if pending_subtasks:
+            for item in pending_subtasks:
+                if item not in completed_subtasks:
+                    completed_subtasks.append(item)
+            pending_subtasks = []
+        if not completed_subtasks and current_subtask:
+            completed_subtasks.append(current_subtask)
+        current_subtask = None
+        current_action = "Completed"
+    elif task.status in ("rejected", "failed") and (
+        str(current_action or "").lower().startswith("awaiting")
+        or "approval_required" in str(current_action or "").lower()
+    ):
+        for item in pending_subtasks:
+            if item not in failed_subtasks:
+                failed_subtasks.append(item)
+        pending_subtasks = []
+        current_subtask = None
+        current_action = f"Finished ({task.status})"
     replan_count = int(state_source.get("replan_count") or 0)
     replan_history = list(state_source.get("replan_history") or [])
     verification_reason = str(state_source.get("verification_reason") or "")
@@ -1001,6 +1036,14 @@ def _build_execution_response(
         ordered_step_responses = [
             TaskStepResponse.model_validate(step) for step in ordered_steps
         ]
+        if task.status == "completed":
+            for step_resp in ordered_step_responses:
+                if step_resp.status in ("approval_required", "in_progress", "pending"):
+                    step_resp.status = "completed"
+        elif task.status == "rejected":
+            for step_resp in ordered_step_responses:
+                if step_resp.status in ("approval_required", "in_progress", "pending"):
+                    step_resp.status = "rejected"
 
     return TaskExecutionResponse(
         task_id=task.id,

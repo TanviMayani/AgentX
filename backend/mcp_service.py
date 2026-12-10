@@ -43,12 +43,9 @@ APPROVAL_GATED_BROWSER_TOOLS: tuple[str, ...] = (
     "browser_type",
 )
 SENSITIVE_ARG_KEYS: tuple[str, ...] = (
-    "password",
-    "passwd",
     "secret",
     "token",
     "jwt",
-    "credential",
     "otp",
     "pin",
     "authorization",

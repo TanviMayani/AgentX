@@ -142,6 +142,69 @@ def _strip_code_fences(text: str) -> str:
     return cleaned.strip()
 
 
+def extract_form_elements_from_snapshot(snapshot_text: str) -> list[dict[str, str]]:
+    """
+    Extract form input/select/button elements with their Playwright ref IDs from
+    a browser snapshot so the agent can target them precisely (e.g. ref="e27")
+    instead of guessing descriptive names like "username" or "role".
+
+    Handles multiple snapshot formats:
+      - [ref=e27]
+      - ref="e27" / ref='e27'
+      - ref: e27
+    """
+    if not snapshot_text:
+        return []
+
+    elements: list[dict[str, str]] = []
+    seen_refs: set[str] = set()
+
+    ref_patterns = [
+        re.compile(r"\[ref=([^\]]+)\]"),
+        re.compile(r'ref=["\']([^"\']+)["\']'),
+        re.compile(r"ref:\s*(\S+)"),
+        re.compile(r"\b(ref|id)=([^\s,]+)"),
+        re.compile(r"\[([e][0-9]+)\]"),
+    ]
+
+    for line in snapshot_text.splitlines():
+        ref_match = None
+        for pat in ref_patterns:
+            ref_match = pat.search(line)
+            if ref_match:
+                # For pattern 4 (ref=x or id=x), group 2 is the value; for others, group 1.
+                ref = ref_match.group(2) if ref_match.re.pattern.startswith(r"\b(ref|id)=") else ref_match.group(1)
+                break
+
+        if not ref_match:
+            continue
+
+        ref = ref_match.group(1)
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+
+        lower = line.lower()
+        if any(k in lower for k in ("input", "textbox", "text field", "password", "email", "username")):
+            elem_type = "input"
+        elif any(k in lower for k in ("select", "dropdown", "combobox")):
+            elem_type = "select"
+        elif any(k in lower for k in ("button", "submit")):
+            elem_type = "button"
+        else:
+            elem_type = "unknown"
+
+        elements.append(
+            {
+                "ref": ref,
+                "type": elem_type,
+                "description": line.strip()[:200],
+            }
+        )
+
+    return elements
+
+
 def deduplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Remove duplicate extracted records across pages while preserving insertion order.

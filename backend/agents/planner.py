@@ -311,6 +311,7 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
         "- For research/multi-step tasks include source identification, navigation/inspection, extraction/deduplication, count/completeness check, report generation (if requested), verification, and completion summary.\n"
         "- Order dependencies logically using `depends_on` step numbers (must refer only to earlier step numbers).\n"
         "- Set `requires_approval=true` ONLY for steps involving clicking elements, submitting forms, logins, emails, purchases, or deletions.\n"
+        "- IMPORTANT: If the task involves logging into a website, do NOT generate email draft steps. Login credential fields (username, email, password) are NOT email recipients. Only generate email steps if the task explicitly asks to send, compose, or forward an email to a person.\n"
         "- If `saved_user_preferences_context` or `recent_conversation_context` is provided, apply relevant preferences when helpful, "
         "but ALWAYS prioritize the user's current task instructions over older memories and NEVER bypass security or approval rules."
     )

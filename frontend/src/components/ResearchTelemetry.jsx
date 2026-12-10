@@ -142,12 +142,19 @@ export default function ResearchTelemetry({ execution }) {
         </div>
       )}
 
-      {emailDrafts.length > 0 && (
-        <div className="alert alert-info top-gap-sm" role="status">
-          Prepared {emailDrafts.length} editable email draft(s). Review, approve,
-          and send from the <strong>Email</strong> tab (never sent automatically).
-        </div>
-      )}
+      {(() => {
+        const pendingEmailDrafts = emailDrafts.filter(
+          (d) => d.status === "draft" || d.status === "approved"
+        );
+        if (pendingEmailDrafts.length === 0) return null;
+        return (
+          <div className="alert alert-info top-gap-sm" role="status">
+            Prepared {pendingEmailDrafts.length} editable email draft(s). Review
+            below and click <strong>Approve &amp; Send Email</strong> (never
+            sent automatically).
+          </div>
+        );
+      })()}
 
       {recoveryEvents.length > 0 && (
         <div className="telemetry-subsection">

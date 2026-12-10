@@ -780,6 +780,9 @@ def _sync_task_status_for_draft(db: Session, draft: EmailDraft, action: str) -> 
             )
         )
         if remaining_pending_drafts == 0 and remaining_pending_approvals == 0:
+            for prior_step in existing_steps:
+                if prior_step.status in ("approval_required", "in_progress", "pending"):
+                    prior_step.status = "completed"
             task.status = "completed"
     elif action == "discarded":
         db.add(
@@ -805,7 +808,11 @@ def _sync_task_status_for_draft(db: Session, draft: EmailDraft, action: str) -> 
                 )
                 .count()
             )
-            task.status = "completed" if sent_count > 0 else "rejected"
+            resolved_task_status = "completed" if sent_count > 0 else "rejected"
+            for prior_step in existing_steps:
+                if prior_step.status in ("approval_required", "in_progress", "pending"):
+                    prior_step.status = resolved_task_status
+            task.status = resolved_task_status
     db.commit()
 
 
