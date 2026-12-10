@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.env
+*.env
+.env.*
+!.env.example
+pip-log.txt
+pip-delete-this-directory.spools
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+*.pickle
+*.pickle.db
+*.pickle.lock
+*.egg-info/
+*.egg
+dist/
+build/
+*.mo
+*.pot
+*.pyc
+*.db
+*.sqlite
+*.sqlite3
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+.pnpm-store
+dist/
+build/
+*.tsbuildinfo
+.eslintcache
+.stylelintcache
+*.tgz
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Playwright / MCP
+.playwright-mcp/
+playwright-report/
+test-results/
+
+# AgentX data
+uploaded_documents/
+generated_reports/
+
+# Environment
+backend/.env
+frontend/.env

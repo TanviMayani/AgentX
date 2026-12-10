@@ -1,0 +1,373 @@
+import { useEffect, useState } from "react";
+import {
+  extractApiError,
+  reportsApi,
+  tasksApi,
+} from "../api/client.js";
+import ExecutionTimeline from "../components/ExecutionTimeline.jsx";
+import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
+import ResearchTelemetry from "../components/ResearchTelemetry.jsx";
+import StatusPill from "../components/StatusPill.jsx";
+import { DownloadIcon, PlayIcon, RefreshIcon } from "../components/Icons.jsx";
+
+export default function TasksPage({
+  tasks,
+  selectedTaskId,
+  gmailStatus,
+  onConnectGmail,
+  onSelectTask,
+  onDataChanged,
+  onNavigate,
+  onDownloadReport,
+}) {
+  const [detailTask, setDetailTask] = useState(null);
+  const [detailExecution, setDetailExecution] = useState(null);
+  const [detailReports, setDetailReports] = useState([]);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const loadTaskDetails = async (taskId, { silent = false } = {}) => {
+    if (!taskId) {
+      setDetailTask(null);
+      setDetailExecution(null);
+      setDetailReports([]);
+      return;
+    }
+
+    if (!silent) {
+      setLoadingDetail(true);
+      setError("");
+    }
+    try {
+      const [taskData, execData, reportData] = await Promise.all([
+        tasksApi.get(taskId),
+        tasksApi.getExecution(taskId),
+        reportsApi.listByTask(taskId),
+      ]);
+      setDetailTask(taskData);
+      setDetailExecution(execData);
+      setDetailReports(reportData || []);
+    } catch (err) {
+      if (!silent) {
+        setError(extractApiError(err, "Could not load task details."));
+      }
+    } finally {
+      if (!silent) {
+        setLoadingDetail(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (selectedTaskId) {
+      loadTaskDetails(selectedTaskId);
+    }
+  }, [selectedTaskId]);
+
+  const selectedTaskSummary = tasks.find((t) => t.id === selectedTaskId);
+  const selectedStatus =
+    detailTask?.id === selectedTaskId
+      ? detailTask.status
+      : selectedTaskSummary?.status;
+
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    const isTaskActive =
+      actionBusy ||
+      selectedStatus === "running" ||
+      selectedStatus === "planning";
+    if (!isTaskActive) return;
+
+    const pollTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        loadTaskDetails(selectedTaskId, { silent: true });
+      }
+    }, 2500);
+
+    return () => {
+      window.clearInterval(pollTimer);
+    };
+  }, [selectedTaskId, selectedStatus, actionBusy]);
+
+  useEffect(() => {
+    if (
+      selectedTaskId &&
+      selectedTaskSummary?.status &&
+      detailTask?.id === selectedTaskId &&
+      selectedTaskSummary.status !== detailTask.status
+    ) {
+      loadTaskDetails(selectedTaskId, { silent: true });
+    }
+  }, [selectedTaskId, selectedTaskSummary?.status]);
+
+  const handleExecuteTask = async (taskId) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await tasksApi.execute(taskId, 24, 8);
+      await loadTaskDetails(taskId);
+      if (onDataChanged) await onDataChanged();
+      setNotice(`Task #${taskId} execution updated.`);
+    } catch (err) {
+      setError(extractApiError(err, "Failed to execute task."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleGenerateExcel = async (taskId) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const createdReport = await reportsApi.generateForTask(taskId);
+      await loadTaskDetails(taskId);
+      if (onDataChanged) await onDataChanged();
+      setNotice(`Generated report: ${createdReport.filename}`);
+    } catch (err) {
+      setError(extractApiError(err, "Could not generate Excel report."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  return (
+    <div className="page-stack">
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">My Tasks</h1>
+          <p className="page-subtitle">
+            Inspect your saved tasks, execution progress, timelines, and generated reports.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="secondary-button icon-button"
+          onClick={onDataChanged}
+        >
+          <RefreshIcon size={16} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      {error && (
+        <div className="alert alert-error" role="alert">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="alert alert-info" role="status">
+          {notice}
+        </div>
+      )}
+
+      {tasks.length === 0 ? (
+        <section className="panel empty-box">
+          <p className="empty-text">
+            You have not created any AgentX tasks yet.
+          </p>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => onNavigate("assistant")}
+          >
+            Open AI Assistant
+          </button>
+        </section>
+      ) : (
+        <div className="tasks-layout">
+          <section className="panel">
+            <h2 className="panel-title">Tasks ({tasks.length})</h2>
+            <div className="task-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Description</th>
+                    <th>Status</th>
+                    <th>Progress</th>
+                    <th>Created</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tasks.map((task) => {
+                    const steps = task.plan || [];
+                    const completedCount = steps.filter(
+                      (s) => s.status === "completed"
+                    ).length;
+                    const isSelected = selectedTaskId === task.id;
+                    return (
+                      <tr
+                        key={task.id}
+                        className={isSelected ? "selected-row" : ""}
+                      >
+                        <td>#{task.id}</td>
+                        <td className="desc-cell">{task.task_description}</td>
+                        <td>
+                          <StatusPill status={task.status} />
+                        </td>
+                        <td>
+                          {completedCount}/{steps.length} steps
+                        </td>
+                        <td className="date-cell">
+                          {new Date(task.created_at).toLocaleString()}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => onSelectTask(task.id)}
+                          >
+                            View Details
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="panel">
+            {!selectedTaskId ? (
+              <p className="empty-text">
+                Select a task from the table to view its plan, execution timeline, and reports.
+              </p>
+            ) : loadingDetail ? (
+              <p className="empty-text">Loading task #{selectedTaskId} details...</p>
+            ) : detailTask ? (
+              <div className="detail-stack">
+                <div className="panel-header">
+                  <div>
+                    <h2 className="panel-title">Task #{detailTask.id}</h2>
+                    <p className="item-meta">
+                      Created {new Date(detailTask.created_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <StatusPill status={detailExecution?.status || detailTask.status} />
+                </div>
+
+                <p className="task-quote">{detailTask.task_description}</p>
+
+                <div className="detail-actions">
+                  {detailTask.status !== "running" && (
+                    <button
+                      type="button"
+                      className="primary-button icon-button"
+                      disabled={actionBusy}
+                      onClick={() => handleExecuteTask(detailTask.id)}
+                    >
+                      <PlayIcon size={15} />
+                      <span>
+                        {actionBusy
+                          ? "Working..."
+                          : detailTask.status === "planned"
+                            ? "Execute Task"
+                            : "Re-run Task"}
+                      </span>
+                    </button>
+                  )}
+
+                  {detailTask.status === "completed" && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={actionBusy}
+                      onClick={() => handleGenerateExcel(detailTask.id)}
+                    >
+                      Generate Excel Report
+                    </button>
+                  )}
+
+                  {detailTask.status === "approval_required" && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => onNavigate("approvals")}
+                    >
+                      Review Pending Approval
+                    </button>
+                  )}
+                </div>
+
+                {detailExecution && (
+                  <ResearchTelemetry execution={detailExecution} />
+                )}
+
+                {detailExecution?.final_answer && (
+                  <div className="result-box">
+                    <h3 className="sub-heading">Execution Result</h3>
+                    <p className="execution-answer">
+                      {detailExecution.final_answer}
+                    </p>
+                  </div>
+                )}
+
+                <InlineEmailApproval
+                  drafts={detailExecution?.generated_email_drafts || []}
+                  gmailStatus={gmailStatus}
+                  onConnectGmail={onConnectGmail}
+                  onDraftUpdated={async () => {
+                    if (detailTask?.id) {
+                      await loadTaskDetails(detailTask.id);
+                    }
+                    if (onDataChanged) await onDataChanged();
+                  }}
+                />
+
+                <div>
+                  <h3 className="sub-heading">Execution Timeline</h3>
+                  <ExecutionTimeline
+                    task={detailTask}
+                    execution={detailExecution}
+                    steps={detailTask.plan || []}
+                  />
+                </div>
+
+                <div>
+                  <h3 className="sub-heading">
+                    Related Reports ({detailReports.length})
+                  </h3>
+                  {detailReports.length === 0 ? (
+                    <p className="empty-text">
+                      No Excel reports generated for this task yet.
+                    </p>
+                  ) : (
+                    <ul className="compact-list">
+                      {detailReports.map((rep) => (
+                        <li key={rep.id} className="compact-item">
+                          <div className="compact-main">
+                            <span className="item-title">{rep.filename}</span>
+                            <span className="item-meta">
+                              {rep.row_count} rows × {rep.column_count} cols ·{" "}
+                              {new Date(rep.created_at).toLocaleString()}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="secondary-button icon-button"
+                            onClick={() => onDownloadReport(rep)}
+                          >
+                            <DownloadIcon size={15} />
+                            <span>Download</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

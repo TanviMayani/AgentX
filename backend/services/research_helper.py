@@ -1,0 +1,298 @@
+"""
+Multi-website research helpers for AgentX (Phase 8).
+
+Handles URL normalization, duplicate URL checks, snapshot link extraction,
+dynamic per-page record extraction with source URLs, and record deduplication.
+"""
+
+import json
+import logging
+import re
+from typing import Any
+from urllib.parse import urljoin, urlparse, urlunparse
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_ollama import ChatOllama
+from pydantic import BaseModel, Field, ValidationError
+
+from agents.planner import ensure_ollama_config
+
+logger = logging.getLogger("google-login-api.research")
+
+DEFAULT_MAX_PAGES = 8
+MAX_ALLOWED_PAGES = 15
+
+RAW_URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+", re.IGNORECASE)
+SNAPSHOT_URL_RE = re.compile(r"-\s*/url:\s*(\S+)", re.IGNORECASE)
+SNAPSHOT_LINK_LABEL_RE = re.compile(r'link\s+"([^"]+)"', re.IGNORECASE)
+MULTI_PAGE_TASK_RE = re.compile(
+    r"\b(research|multi|websites?|pages?|links?|follow|pagination|next\s+page|compare|collect|find\s+\w+)\b",
+    re.IGNORECASE,
+)
+
+
+class PageExtractionSchema(BaseModel):
+    """Structured per-page extraction output from Qwen 2.5 7B."""
+
+    fields: list[str] = Field(default_factory=list)
+    records: list[dict[str, Any]] = Field(default_factory=list)
+    relevant_next_urls: list[str] = Field(default_factory=list)
+    enough_information: bool = False
+
+
+def normalize_url(raw_url: str) -> str:
+    """Normalize an http/https URL so duplicate checks catch trailing slash/fragment differences."""
+    cleaned = (raw_url or "").strip().rstrip(".,;:")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    return urlunparse((scheme, netloc, path, "", parsed.query, ""))
+
+
+def extract_urls_from_text(text: str) -> list[str]:
+    """Extract unique normalized http/https URLs mentioned in a prompt or text."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in RAW_URL_RE.findall(text or ""):
+        norm = normalize_url(match)
+        if norm and norm not in seen:
+            seen.add(norm)
+            urls.append(norm)
+    return urls
+
+
+def is_duplicate_url(url: str, visited_urls: list[str]) -> bool:
+    """Return True if a normalized URL has already been visited."""
+    norm = normalize_url(url)
+    if not norm:
+        return True
+    visited_set = {normalize_url(u) for u in visited_urls if normalize_url(u)}
+    return norm in visited_set
+
+
+def next_unvisited_candidate(
+    candidate_urls: list[str],
+    visited_urls: list[str],
+) -> str | None:
+    """Return the first valid unvisited http/https candidate URL, or None."""
+    for candidate in candidate_urls:
+        norm = normalize_url(candidate)
+        if norm and not is_duplicate_url(norm, visited_urls):
+            return norm
+    return None
+
+
+def extract_links_from_snapshot(
+    snapshot_text: str,
+    base_url: str | None = None,
+) -> list[dict[str, str]]:
+    """
+    Parse hyperlink entries (`- /url: ...`) from a Playwright MCP snapshot.
+
+    Resolves relative links using `base_url` and filters to http/https URLs.
+    """
+    if not snapshot_text:
+        return []
+
+    links: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    last_label = ""
+
+    for line in snapshot_text.splitlines():
+        label_match = SNAPSHOT_LINK_LABEL_RE.search(line)
+        if label_match:
+            last_label = label_match.group(1).strip()
+
+        url_match = SNAPSHOT_URL_RE.search(line)
+        if url_match:
+            raw_href = url_match.group(1).strip()
+            resolved = urljoin(base_url, raw_href) if base_url else raw_href
+            norm = normalize_url(resolved)
+            if norm and norm not in seen_urls:
+                seen_urls.add(norm)
+                links.append(
+                    {
+                        "label": last_label or norm,
+                        "url": norm,
+                    }
+                )
+            last_label = ""
+
+    return links
+
+
+def is_multi_page_research_task(task_description: str) -> bool:
+    """Return True when the task implies visiting multiple pages or websites."""
+    urls = extract_urls_from_text(task_description)
+    if len(urls) > 1:
+        return True
+    return bool(MULTI_PAGE_TASK_RE.search(task_description or ""))
+
+
+def _strip_code_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def deduplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Remove duplicate extracted records across pages while preserving insertion order.
+
+    Comparison ignores `source_url` casing/trailing slashes and normalizes strings so
+    identical records observed twice are collapsed into one.
+    """
+    unique: list[dict[str, Any]] = []
+    seen_signatures: set[str] = set()
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        cleaned_rec: dict[str, Any] = {}
+        sig_parts: list[tuple[str, str]] = []
+        has_content = False
+
+        for key, value in rec.items():
+            clean_key = " ".join(str(key).split()).strip()
+            if not clean_key:
+                continue
+            val_str = "" if value is None else " ".join(str(value).split()).strip()
+            if clean_key.lower() == "source_url" and val_str:
+                val_str = normalize_url(val_str) or val_str
+            cleaned_rec[clean_key] = val_str
+            if val_str and clean_key.lower() != "source_url":
+                has_content = True
+            sig_parts.append((clean_key.lower(), val_str.lower()))
+
+        if not has_content:
+            continue
+
+        sig = json.dumps(sorted(sig_parts), ensure_ascii=False)
+        if sig not in seen_signatures:
+            seen_signatures.add(sig)
+            unique.append(cleaned_rec)
+
+    return unique
+
+
+def extract_page_records(
+    *,
+    task_description: str,
+    page_url: str,
+    snapshot_text: str,
+    discovered_links: list[dict[str, str]] | None = None,
+    existing_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Use Qwen 2.5 7B to dynamically extract task-relevant structured records from a page snapshot.
+
+    Always attaches `source_url` to each extracted record and never invents missing values.
+    """
+    if not snapshot_text or not snapshot_text.strip():
+        return {
+            "records": [],
+            "relevant_next_urls": [],
+            "enough_information": False,
+        }
+
+    base_url, model_name = ensure_ollama_config()
+    llm = ChatOllama(
+        model=model_name,
+        base_url=base_url,
+        temperature=0.1,
+        format="json",
+    )
+
+    norm_page_url = normalize_url(page_url) or page_url
+    available_links = (discovered_links or [])[:15]
+
+    system_prompt = (
+        "You are AgentX's dynamic information extractor.\n"
+        "Given the user's research task and ONE webpage's snapshot, extract relevant structured records.\n"
+        "Rules (STRICT):\n"
+        "- Choose field names dynamically that fit the task (do NOT hardcode unrelated fields).\n"
+        "- Extract ONLY facts explicitly visible in the snapshot.\n"
+        "- If a field is missing from the page, use empty string \"\" — NEVER invent or guess values.\n"
+        "- Every record MUST include \"source_url\" set to the provided page_url.\n"
+        "- If the task asks to follow links, paginate, or collect across pages and relevant unvisited links exist in discovered_links, include up to 3 relevant URLs in relevant_next_urls.\n"
+        "- Set enough_information=true if the task goal is already satisfied with what has been collected.\n\n"
+        "Respond ONLY with valid JSON matching:\n"
+        "{\n"
+        '  "fields": ["Field 1", "Field 2", "source_url"],\n'
+        '  "records": [{"Field 1": "...", "Field 2": "...", "source_url": "https://..."}],\n'
+        '  "relevant_next_urls": ["https://..."],\n'
+        '  "enough_information": true or false\n'
+        "}"
+    )
+
+    user_prompt = json.dumps(
+        {
+            "task": task_description,
+            "page_url": norm_page_url,
+            "snapshot": snapshot_text[:3500],
+            "discovered_links": available_links,
+            "records_collected_so_far": len(existing_records or []),
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        response = llm.invoke(
+            [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=user_prompt),
+            ]
+        )
+        raw_text = (
+            response.content
+            if isinstance(response.content, str)
+            else str(response.content)
+        )
+        parsed = PageExtractionSchema.model_validate(
+            json.loads(_strip_code_fences(raw_text))
+        )
+    except (json.JSONDecodeError, ValidationError, Exception) as exc:
+        logger.warning(
+            "Dynamic page extraction fallback for '%s' (%s).",
+            norm_page_url,
+            type(exc).__name__,
+        )
+        return {
+            "records": [],
+            "relevant_next_urls": [],
+            "enough_information": False,
+        }
+
+    records_with_source: list[dict[str, Any]] = []
+    for rec in parsed.records:
+        if not isinstance(rec, dict):
+            continue
+        item = dict(rec)
+        item["source_url"] = norm_page_url
+        records_with_source.append(item)
+
+    valid_next_urls: list[str] = []
+    for candidate in parsed.relevant_next_urls:
+        norm = normalize_url(candidate)
+        if norm and norm != norm_page_url and norm not in valid_next_urls:
+            valid_next_urls.append(norm)
+
+    cleaned_records = deduplicate_records(records_with_source)
+    logger.info(
+        "Extracted %d record(s) from '%s' (next_links=%d).",
+        len(cleaned_records),
+        norm_page_url,
+        len(valid_next_urls),
+    )
+    return {
+        "records": cleaned_records,
+        "relevant_next_urls": valid_next_urls,
+        "enough_information": parsed.enough_information,
+    }
