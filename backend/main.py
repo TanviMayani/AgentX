@@ -72,7 +72,7 @@ from agents.browser_agent import (
 )
 from services.research_helper import DEFAULT_MAX_PAGES
 from agents.planner import OLLAMA_BASE_URL, OLLAMA_MODEL, run_task_planner
-from database import DATABASE_URL, User, get_db, init_db
+from database import DATABASE_URL, SessionLocal, User, get_db, init_db
 from mcp_service import (
     ALLOWED_BROWSER_TOOLS,
     APPROVAL_GATED_BROWSER_TOOLS,
@@ -337,6 +337,23 @@ async def lifespan(app: FastAPI):
     try:
         init_db()
         logger.info("Database connection verified and tables are ready.")
+        db = SessionLocal()
+        try:
+            orphaned = (
+                db.query(Task)
+                .filter(Task.status.in_(["running", "planning"]))
+                .all()
+            )
+            if orphaned:
+                for orphan_task in orphaned:
+                    orphan_task.status = "failed"
+                db.commit()
+                logger.warning(
+                    "Recovered %d orphaned running/planning task(s) from prior session.",
+                    len(orphaned),
+                )
+        finally:
+            db.close()
     except SQLAlchemyError as exc:
         # Log the error type without exposing connection string credentials.
         logger.error(
@@ -1228,9 +1245,19 @@ def execute_agent_task(
         )
 
     if task.status == "running":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Task is already running.",
+        stale_cutoff = datetime.now(timezone.utc) - timedelta(minutes=8)
+        task_updated = task.updated_at
+        if task_updated is not None and task_updated.tzinfo is None:
+            task_updated = task_updated.replace(tzinfo=timezone.utc)
+        if task_updated is not None and task_updated > stale_cutoff:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Task is already running.",
+            )
+        logger.warning(
+            "Task id=%s appeared stuck in 'running' since %s; allowing fresh re-run.",
+            task.id,
+            task.updated_at,
         )
 
     max_operations = body.max_operations if body else DEFAULT_MAX_OPERATIONS
@@ -1318,6 +1345,44 @@ def execute_agent_task(
         pending_approval=created_approval,
         execution_result=result,
     )
+
+
+@app.post("/agent/tasks/{task_id}/stop", response_model=TaskResponse)
+def stop_agent_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stop/reset a stuck or running task so the user can inspect or re-run it."""
+    task = (
+        db.query(Task)
+        .options(joinedload(Task.steps))
+        .filter(Task.id == task_id, Task.user_id == current_user.id)
+        .first()
+    )
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found.",
+        )
+    if task.status in ("running", "planning"):
+        ordered = sorted(task.steps, key=lambda s: s.step_number)
+        next_num = (ordered[-1].step_number + 1) if ordered else 1
+        db.add(
+            TaskStep(
+                task_id=task.id,
+                step_number=next_num,
+                description="Task stopped by user",
+                status="failed",
+                result="Stopped manually while running; you can re-run this task anytime.",
+            )
+        )
+        task.status = "failed"
+        db.commit()
+        db.refresh(task)
+        db.expire(task, ["steps"])
+        logger.info("Stopped task_id=%s at user request (user_id=%s).", task.id, current_user.id)
+    return _serialize_task(task)
 
 
 @app.get("/agent/tasks/{task_id}/execution", response_model=TaskExecutionResponse)

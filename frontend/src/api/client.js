@@ -80,6 +80,7 @@ export const tasksApi = {
     ).data,
   getExecution: async (taskId) =>
     (await api.get(`/agent/tasks/${taskId}/execution`)).data,
+  stop: async (taskId) => (await api.post(`/agent/tasks/${taskId}/stop`)).data,
 };
 
 export const approvalsApi = {

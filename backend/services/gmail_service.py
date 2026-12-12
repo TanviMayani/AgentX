@@ -1083,6 +1083,7 @@ def recommend_and_generate_email_drafts(
             "STRICT RULES:\n"
             "- Set `recipient_email` to the email address from `verified_observed_emails` (or \"\" if none provided).\n"
             "- Write a clear, concise Subject line and a polite, realistic email body signed with `sender_name` (and relevant preferences from `user_context` if applicable).\n"
+            "When drafting time-sensitive emails (such as leave requests), use the actual `current_date` instead of placeholders like `[Date]`.\n"
             "- NEVER mention websites or research when the user simply asked to write/send an email.\n"
             "- Set `company_name` to a short label describing the email topic (e.g. 'Leave Request' or recipient organization if known) and `selection_reason` briefly explaining why this recipient was selected.\n"
             "Respond ONLY with valid JSON:\n"
@@ -1091,6 +1092,7 @@ def recommend_and_generate_email_drafts(
     user_prompt = json.dumps(
         {
             "task": task_description,
+            "current_date": datetime.now().strftime("%A, %B %d, %Y"),
             "sender_name": sender_name,
             "user_context": [m.get("memory", "") for m in (user_memories or [])],
             "verified_observed_emails": verified_emails,

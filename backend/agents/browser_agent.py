@@ -331,9 +331,13 @@ def _is_access_blocked_snapshot(content: str) -> bool:
 
 
 def _detect_requested_count(task_text: str) -> int | None:
-    """Detect an explicit small item count requested in the task (e.g., '5 AI internships')."""
+    """Detect an explicit small item count requested in the task (e.g., '5 AI internships', 'top3 news')."""
+    item_nouns = (
+        r"(?:interns?\w*|jobs?|news|headlines?|stories|updates?|articles?|reports?|"
+        r"results?|items?|companies|sites?|websites?|records?|topics?|opportunities|roles?|openings?)"
+    )
     digit_match = re.search(
-        r"\b(\d{1,2})\s+(?:[a-z/]+\s+){0,3}(?:interns?\w*|jobs?|results?|items?|companies|sites?|websites?|articles?|records?)\b",
+        rf"\b(?:top\s*)?(\d{{1,2}})\s+(?:[a-z0-9/]+\s+){{0,4}}{item_nouns}\b",
         task_text or "",
         flags=re.IGNORECASE,
     )
@@ -342,7 +346,7 @@ def _detect_requested_count(task_text: str) -> int | None:
         return val if val > 0 else None
 
     word_match = re.search(
-        r"\b(" + "|".join(NUMBER_WORDS.keys()) + r")\s+(?:[a-z/]+\s+){0,3}(?:interns?\w*|jobs?|results?|items?|companies|sites?|websites?|articles?|records?)\b",
+        r"\b(" + "|".join(NUMBER_WORDS.keys()) + rf")\s+(?:[a-z0-9/]+\s+){{0,4}}{item_nouns}\b",
         task_text or "",
         flags=re.IGNORECASE,
     )
@@ -857,6 +861,41 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
             "next_decision": "finish",
             "pending_action": None,
         }
+
+    if not task_requests_interaction and detect_sensitive_intent(state["task"]) is None:
+        if next_candidate and len(pages_visited) < max_pages:
+            logger.info("Routing directly to next research URL '%s' without extra LLM hop.", next_candidate)
+            return {
+                **tracking,
+                "plan_steps": plan_steps,
+                "candidate_urls": candidate_urls,
+                "needs_replan": False,
+                "replan_count": replan_count,
+                "replan_history": replan_history,
+                "recovery_events": recovery_events,
+                "current_action": f"Navigating to {next_candidate}",
+                "next_decision": "call_tool",
+                "pending_action": {
+                    "tool_name": "browser_navigate",
+                    "arguments": {"url": next_candidate},
+                    "reason": f"Visit queued research URL {next_candidate}.",
+                    "is_approved": False,
+                },
+            }
+        if has_snapshot and not next_candidate:
+            logger.info("All queued research URLs inspected; moving directly to verification.")
+            return {
+                **tracking,
+                "plan_steps": plan_steps,
+                "candidate_urls": candidate_urls,
+                "needs_replan": False,
+                "replan_count": replan_count,
+                "replan_history": replan_history,
+                "recovery_events": recovery_events,
+                "current_action": "Verifying collected research",
+                "next_decision": "finish",
+                "pending_action": None,
+            }
 
     approval_tools_summary = (
         [
@@ -2529,59 +2568,70 @@ async def _run_browser_execution_async(
     thread_id = get_task_thread_id(task_id)
     clear_thread_checkpoints(thread_id)
 
+    initial_subtasks = normalize_subtasks(existing_plan_steps or [])
+    tracking = _sync_subtask_tracking(initial_subtasks)
+    base_initial_state: dict[str, Any] = {
+        "task": task_description,
+        "required_output": "",
+        "user_id": user_id,
+        "task_id": task_id,
+        "user_memories": user_memories or [],
+        "conversation_context": conversation_context or [],
+        "plan_steps": existing_plan_steps or [],
+        **tracking,
+        "current_action": "Starting task execution",
+        "allowed_tools": [],
+        "approval_gated_tools": [],
+        "current_url": None,
+        "needs_snapshot": False,
+        "needs_replan": False,
+        "replan_count": 0,
+        "replan_history": [],
+        "last_failure_reason": None,
+        "pages_visited": [],
+        "failed_urls": [],
+        "candidate_urls": [],
+        "discovered_links": [],
+        "form_elements": [],
+        "extracted_records": [],
+        "recovery_events": [],
+        "limit_reached_reason": None,
+        "max_pages": bounded_max_pages,
+        "operation_count": 0,
+        "max_operations": bounded_max_ops,
+        "retry_count": 0,
+        "pending_action": None,
+        "pending_approval": None,
+        "last_observation": None,
+        "observations": [],
+        "executed_steps": [],
+        "next_decision": "continue",
+        "verified": False,
+        "verification_reason": "",
+        "verification_checks": {},
+        "final_status": "running",
+        "final_answer": "",
+        "approval_reason": None,
+        "report_requested": is_excel_report_requested(task_description),
+        "generated_report": None,
+        "report_message": None,
+        "search_results": [],
+        "email_requested": is_email_workflow_requested(task_description),
+        "generated_email_drafts": [],
+    }
+
+    if is_direct_compose_only_email_task(task_description):
+        result = await browser_execution_graph.ainvoke(
+            base_initial_state,
+            config={"configurable": {"thread_id": thread_id}},
+        )
+        return _format_graph_output(result)
+
     async with PlaywrightMCPSession() as mcp_session:
-        allowed_tools = mcp_session.get_allowed_tools()
-        approval_gated_tools = mcp_session.get_approval_gated_tools()
-        initial_subtasks = normalize_subtasks(existing_plan_steps or [])
-        tracking = _sync_subtask_tracking(initial_subtasks)
         initial_state: ExecutionState = {
-            "task": task_description,
-            "required_output": "",
-            "user_id": user_id,
-            "task_id": task_id,
-            "user_memories": user_memories or [],
-            "conversation_context": conversation_context or [],
-            "plan_steps": existing_plan_steps or [],
-            **tracking,
-            "current_action": "Starting task execution",
-            "allowed_tools": allowed_tools,
-            "approval_gated_tools": approval_gated_tools,
-            "current_url": None,
-            "needs_snapshot": False,
-            "needs_replan": False,
-            "replan_count": 0,
-            "replan_history": [],
-            "last_failure_reason": None,
-            "pages_visited": [],
-            "failed_urls": [],
-            "candidate_urls": [],
-            "discovered_links": [],
-            "form_elements": [],
-            "extracted_records": [],
-            "recovery_events": [],
-            "limit_reached_reason": None,
-            "max_pages": bounded_max_pages,
-            "operation_count": 0,
-            "max_operations": bounded_max_ops,
-            "retry_count": 0,
-            "pending_action": None,
-            "pending_approval": None,
-            "last_observation": None,
-            "observations": [],
-            "executed_steps": [],
-            "next_decision": "continue",
-            "verified": False,
-            "verification_reason": "",
-            "verification_checks": {},
-            "final_status": "running",
-            "final_answer": "",
-            "approval_reason": None,
-            "report_requested": is_excel_report_requested(task_description),
-            "generated_report": None,
-            "report_message": None,
-            "search_results": [],
-            "email_requested": is_email_workflow_requested(task_description),
-            "generated_email_drafts": [],
+            **base_initial_state,
+            "allowed_tools": mcp_session.get_allowed_tools(),
+            "approval_gated_tools": mcp_session.get_approval_gated_tools(),
         }
         result = await browser_execution_graph.ainvoke(
             initial_state,

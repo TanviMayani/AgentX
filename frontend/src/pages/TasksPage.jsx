@@ -119,6 +119,23 @@ export default function TasksPage({
     }
   };
 
+  const handleStopTask = async (taskId) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await tasksApi.stop(taskId);
+      await loadTaskDetails(taskId);
+      if (onDataChanged) await onDataChanged();
+      setNotice(`Task #${taskId} was stopped.`);
+    } catch (err) {
+      setError(extractApiError(err, "Could not stop task."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleGenerateExcel = async (taskId) => {
     if (actionBusy) return;
     setActionBusy(true);
@@ -257,6 +274,18 @@ export default function TasksPage({
                 <p className="task-quote">{detailTask.task_description}</p>
 
                 <div className="detail-actions">
+                  {(detailTask.status === "running" ||
+                    detailTask.status === "planning") && (
+                    <button
+                      type="button"
+                      className="reject-button"
+                      disabled={actionBusy}
+                      onClick={() => handleStopTask(detailTask.id)}
+                    >
+                      {actionBusy ? "Stopping..." : "Stop Task"}
+                    </button>
+                  )}
+
                   {detailTask.status !== "running" && (
                     <button
                       type="button"

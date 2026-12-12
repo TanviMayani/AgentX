@@ -251,6 +251,13 @@ def retrieve_relevant_memories(
         return []
 
     query_tokens = _tokenize(query_text)
+    asks_about_self = bool(
+        re.search(
+            r"\b(my\s+name|who\s+am\s+i|about\s+me|what\s+is\s+my|remember\s+me)\b",
+            query_text or "",
+            re.IGNORECASE,
+        )
+    )
     scored: list[tuple[float, Memory]] = []
 
     for idx, mem in enumerate(candidates):
@@ -258,9 +265,15 @@ def retrieve_relevant_memories(
         overlap = len(query_tokens & mem_tokens)
         # Small boost for user Preferences when query mentions search/report/stack/prefer.
         pref_boost = 0.5 if mem.category == "Preferences" and overlap > 0 else 0.0
+        identity_boost = (
+            1.0
+            if asks_about_self
+            and any(w in mem.memory.lower() for w in ("name", "user is", "called", "student", "developer", "engineer"))
+            else 0.0
+        )
         recency_tiebreaker = max(0.0, (50 - idx) * 0.001)
-        score = overlap + pref_boost + recency_tiebreaker
-        if overlap > 0:
+        score = overlap + pref_boost + identity_boost + recency_tiebreaker
+        if overlap > 0 or identity_boost > 0:
             scored.append((score, mem))
 
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -332,11 +345,11 @@ def extract_and_store_memories(
 
     system_prompt = (
         "You are AgentX's conservative long-term memory extractor.\n"
-        "Extract ONLY reusable, long-term user preferences, skills, locations, project requirements, or communication preferences stated by the user.\n"
+        "Extract ONLY reusable, long-term facts stated by the user — such as their name/preferred name, role, preferences, skills, locations, or project requirements.\n"
         "STRICT RULES:\n"
         "- Do NOT save greetings, one-off commands (e.g. 'open example.com'), temporary chatter, or assistant boilerplate.\n"
         "- Do NOT invent facts.\n"
-        "- NEVER store passwords, tokens, API keys, emails/phones, or sensitive personal info.\n"
+        "- NEVER store passwords, tokens, API keys, bank/card numbers, or phone/ID numbers.\n"
         "- Allowed categories: Preferences, Work, Learning, Projects, General.\n"
         "- If a new preference directly updates/contradicts an existing memory in existing_memories, set replaces_existing_id to that memory's id.\n"
         "- If there is nothing worth saving long-term, return {\"memories\": []}.\n\n"
