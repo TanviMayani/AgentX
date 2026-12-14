@@ -108,7 +108,7 @@ export default function TasksPage({
     setError("");
     setNotice("");
     try {
-      await tasksApi.execute(taskId, 24, 8);
+      await tasksApi.execute(taskId, 80, 30);
       await loadTaskDetails(taskId);
       if (onDataChanged) await onDataChanged();
       setNotice(`Task #${taskId} execution updated.`);

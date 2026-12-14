@@ -34,7 +34,7 @@ export default function AssistantPage({
   const [chatError, setChatError] = useState("");
 
   const [prompt, setPrompt] = useState("");
-  const [budgetPreset, setBudgetPreset] = useState("auto");
+  const [budgetPreset, setBudgetPreset] = useState("max");
   const [submitting, setSubmitting] = useState(false);
   const [phaseLabel, setPhaseLabel] = useState("");
   const [error, setError] = useState("");
@@ -192,10 +192,10 @@ export default function AssistantPage({
 
       const budgetConfig =
         budgetPreset === "min"
-          ? { ops: 6, pages: 3 }
-          : budgetPreset === "max"
+          ? { ops: 12, pages: 5 }
+          : budgetPreset === "auto"
             ? { ops: 40, pages: 15 }
-            : { ops: 24, pages: 8 };
+            : { ops: 80, pages: 30 };
 
       setPhaseLabel("Executing multi-page research & report workflow via Playwright MCP...");
       await tasksApi.execute(created.id, budgetConfig.ops, budgetConfig.pages);
@@ -431,9 +431,9 @@ export default function AssistantPage({
               disabled={submitting}
               aria-label="Execution budget preset"
             >
-              <option value="min">Quick Min (6 ops · 3 pages)</option>
-              <option value="auto">Adaptive Auto (24 ops · 8 pages)</option>
-              <option value="max">Deep Max (40 ops · 15 pages)</option>
+              <option value="min">Quick Min (12 ops · 5 pages)</option>
+              <option value="auto">Balanced (40 ops · 15 pages)</option>
+              <option value="max">Deep Max (80 ops · 30 pages)</option>
             </select>
             <button
               type="submit"

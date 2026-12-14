@@ -32,7 +32,7 @@ export default function ResearchTelemetry({ execution }) {
         <div className="telemetry-card">
           <span className="telemetry-label">Pages Visited</span>
           <span className="telemetry-value">
-            {pagesVisited.length} / {execution.max_pages ?? 8}
+            {pagesVisited.length} / {execution.max_pages ?? 30}
           </span>
         </div>
 

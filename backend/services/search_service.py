@@ -23,7 +23,7 @@ from services.research_helper import normalize_url
 
 logger = logging.getLogger("google-login-api.search")
 
-MAX_SEARCH_RESULTS = 8
+MAX_SEARCH_RESULTS = 20
 EMAIL_EXTRACT_RE = re.compile(
     r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b"
 )
@@ -160,7 +160,7 @@ def search_web_results(
             "error": "Search query cannot be empty.",
         }
 
-    bounded_limit = min(max(1, max_results), 12)
+    bounded_limit = min(max(1, max_results), 20)
     logger.info("Running dynamic web search for query (len=%d).", len(cleaned_query))
 
     verified_results: list[dict[str, str]] = []

@@ -69,8 +69,8 @@ class MCPBrowserTestResponse(BaseModel):
 class ExecuteTaskRequest(BaseModel):
     """Optional configuration when executing a saved AgentX task."""
 
-    max_operations: int = Field(default=24, ge=1, le=40)
-    max_pages: int = Field(default=8, ge=1, le=15)
+    max_operations: int = Field(default=80, ge=1, le=80)
+    max_pages: int = Field(default=30, ge=1, le=30)
 
 
 class ReportResponse(BaseModel):
@@ -135,8 +135,8 @@ class TaskExecutionResponse(BaseModel):
     task_description: str
     status: str
     operations_used: int
-    max_operations: int = 24
-    max_pages: int = 8
+    max_operations: int = 80
+    max_pages: int = 30
     verified: bool
     verification_reason: str = ""
     verification_checks: dict = Field(default_factory=dict)

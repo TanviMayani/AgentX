@@ -18,7 +18,7 @@ export const api = axios.create({
   },
 });
 
-const LONG_REQUEST_CONFIG = { timeout: 300000 };
+const LONG_REQUEST_CONFIG = { timeout: 900000 };
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -67,7 +67,7 @@ export const tasksApi = {
         LONG_REQUEST_CONFIG
       )
     ).data,
-  execute: async (taskId, maxOperations = 24, maxPages = 8) =>
+  execute: async (taskId, maxOperations = 80, maxPages = 30) =>
     (
       await api.post(
         `/agent/tasks/${taskId}/execute`,

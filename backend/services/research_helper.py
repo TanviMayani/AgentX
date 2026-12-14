@@ -19,8 +19,8 @@ from agents.planner import ensure_ollama_config
 
 logger = logging.getLogger("google-login-api.research")
 
-DEFAULT_MAX_PAGES = 8
-MAX_ALLOWED_PAGES = 15
+DEFAULT_MAX_PAGES = 30
+MAX_ALLOWED_PAGES = 30
 
 RAW_URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+", re.IGNORECASE)
 SNAPSHOT_URL_RE = re.compile(r"-\s*/url:\s*(\S+)", re.IGNORECASE)

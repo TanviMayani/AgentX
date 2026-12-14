@@ -23,8 +23,8 @@ logger = logging.getLogger("google-login-api.mcp")
 PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp"
 CONTROLLED_TEST_URL = "https://example.com"
 MCP_CONNECT_TIMEOUT_SECONDS = 30
-MCP_TOOL_TIMEOUT_SECONDS = 45
-MAX_PAGE_CONTENT_CHARS = 4000
+MCP_TOOL_TIMEOUT_SECONDS = 60
+MAX_PAGE_CONTENT_CHARS = 7000
 ALLOWED_BROWSER_TOOLS: tuple[str, ...] = (
     "browser_navigate",
     "browser_snapshot",

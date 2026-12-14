@@ -73,10 +73,10 @@ from services.search_service import (
 
 logger = logging.getLogger("google-login-api.browser-agent")
 
-DEFAULT_MAX_OPERATIONS = 24
-MAX_ALLOWED_OPERATIONS = 40
-MAX_RETRY_COUNT = 1
-MAX_REPLAN_COUNT = 2
+DEFAULT_MAX_OPERATIONS = 80
+MAX_ALLOWED_OPERATIONS = 80
+MAX_RETRY_COUNT = 2
+MAX_REPLAN_COUNT = 3
 
 NUMBER_WORDS: dict[str, int] = {
     "one": 1,
@@ -566,7 +566,7 @@ def search_node(state: ExecutionState) -> dict[str, Any]:
 
     executed_steps = list(state.get("executed_steps") or [])
     recovery_events = list(state.get("recovery_events") or [])
-    search_res = search_web_results(task_text, max_results=12)
+    search_res = search_web_results(task_text, max_results=20)
     verified_hits = search_res.get("results") or []
 
     if not search_res.get("success") or not verified_hits:
@@ -2620,10 +2620,15 @@ async def _run_browser_execution_async(
         "generated_email_drafts": [],
     }
 
+    recursion_limit = max(160, bounded_max_ops * 5 + 30)
+
     if is_direct_compose_only_email_task(task_description):
         result = await browser_execution_graph.ainvoke(
             base_initial_state,
-            config={"configurable": {"thread_id": thread_id}},
+            config={
+                "recursion_limit": recursion_limit,
+                "configurable": {"thread_id": thread_id},
+            },
         )
         return _format_graph_output(result)
 
@@ -2636,10 +2641,11 @@ async def _run_browser_execution_async(
         result = await browser_execution_graph.ainvoke(
             initial_state,
             config={
+                "recursion_limit": recursion_limit,
                 "configurable": {
                     "thread_id": thread_id,
                     "mcp_session": mcp_session,
-                }
+                },
             },
         )
         return _format_graph_output(result)
@@ -2662,12 +2668,17 @@ async def _resume_browser_execution_async(
         "decision_reason": decision_reason or "",
     }
 
+    resume_recursion_limit = max(160, MAX_ALLOWED_OPERATIONS * 5 + 30)
+
     if not approved or action_name not in (
         ALLOWED_BROWSER_TOOLS + APPROVAL_GATED_BROWSER_TOOLS
     ):
         result = await browser_execution_graph.ainvoke(
             Command(resume=resume_payload),
-            config={"configurable": {"thread_id": thread_id}},
+            config={
+                "recursion_limit": resume_recursion_limit,
+                "configurable": {"thread_id": thread_id},
+            },
         )
         return _format_graph_output(result)
 
@@ -2675,10 +2686,11 @@ async def _resume_browser_execution_async(
         result = await browser_execution_graph.ainvoke(
             Command(resume=resume_payload),
             config={
+                "recursion_limit": resume_recursion_limit,
                 "configurable": {
                     "thread_id": thread_id,
                     "mcp_session": mcp_session,
-                }
+                },
             },
         )
         return _format_graph_output(result)
