@@ -2,6 +2,7 @@ import { useState } from "react";
 import { approvalsApi, extractApiError } from "../api/client.js";
 import ExecutionTimeline from "../components/ExecutionTimeline.jsx";
 import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
+import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
 import { RefreshIcon } from "../components/Icons.jsx";
 
@@ -262,9 +263,7 @@ export default function ApprovalsPage({
                 </h2>
                 <StatusPill status={lastOutcome.execution.status} />
               </div>
-              <p className="execution-answer">
-                {lastOutcome.execution.final_answer}
-              </p>
+              <ResultText text={lastOutcome.execution.final_answer} />
               <ExecutionTimeline execution={lastOutcome.execution} />
             </section>
           )}

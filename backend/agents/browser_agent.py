@@ -64,6 +64,7 @@ from services.research_helper import (
     next_unvisited_candidate,
     normalize_url,
     strip_playwright_boilerplate,
+    summarize_browser_output,
 )
 from services.search_service import (
     extract_verified_emails_from_text,
@@ -460,6 +461,20 @@ def _strip_code_fences(text: str) -> str:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return cleaned.strip()
+
+
+def _extract_json_object(text: str) -> str:
+    """Return the JSON object part of an LLM response, even with extra text around it."""
+    cleaned = _strip_code_fences(text)
+    try:
+        json.loads(cleaned)
+        return cleaned
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return cleaned[start : end + 1]
+        return cleaned
 
 
 def _create_llm() -> ChatOllama:
@@ -2065,7 +2080,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
 
     try:
         parsed = VerificationOutputSchema.model_validate(
-            json.loads(_strip_code_fences(raw_text))
+            json.loads(_extract_json_object(raw_text))
         )
         final_answer = parsed.final_answer.strip()
         if state.get("limit_reached_reason"):
@@ -2100,6 +2115,15 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
         fallback_content = successful_obs[-1].get("content", "")
         resolved_status = "partial" if is_partial_evidence else "completed"
         logger.warning("Verification JSON parsing failed; returning observed browser summary.")
+        records_count = len(deduplicate_records(state.get("extracted_records", [])))
+        page_summary = summarize_browser_output(fallback_content)
+        fallback_answer = (
+            f"Task ended with status: {resolved_status}. "
+            f"The AI summary was not generated for this run. "
+            f"Collected records: {records_count}."
+        )
+        if page_summary:
+            fallback_answer = f"{fallback_answer}\n\n{page_summary}"
         return {
             **_sync_subtask_tracking(subtasks),
             "current_action": f"Verification {resolved_status}",
@@ -2107,7 +2131,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
             "verification_reason": "Browser page content was captured and audited.",
             "verification_checks": checks,
             "final_status": resolved_status,
-            "final_answer": fallback_content[:1500],
+            "final_answer": fallback_answer[:1500],
         }
 
 

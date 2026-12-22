@@ -7,6 +7,7 @@ import {
 import ExecutionTimeline from "../components/ExecutionTimeline.jsx";
 import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
 import ResearchTelemetry from "../components/ResearchTelemetry.jsx";
+import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
 import { DownloadIcon, PlayIcon, TrashIcon } from "../components/Icons.jsx";
 import { formatStepResult } from "../utils/formatStepResult.js";
@@ -503,11 +504,13 @@ export default function AssistantPage({
                     Email approval ready below — review recipients/message and click Approve &amp; Send Email (or Discard).
                   </div>
                 )}
-                <p className="execution-answer">
-                  {execution.final_answer ||
+                <ResultText
+                  text={
+                    execution.final_answer ||
                     execution.approval_reason ||
-                    "Task execution updated."}
-                </p>
+                    "Task execution updated."
+                  }
+                />
 
                 {execution.status === "approval_required" &&
                   execution.pending_approval && (

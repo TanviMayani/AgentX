@@ -156,6 +156,67 @@ def strip_playwright_boilerplate(text: str) -> str:
     return cleaned.strip()
 
 
+def is_raw_browser_dump(text: str) -> bool:
+    """Return True when text is a raw Playwright page/tool dump."""
+    if not text:
+        return False
+    markers = (
+        "### Ran Playwright code",
+        "### Snapshot",
+        "### Page",
+        "### Error",
+        "```yaml",
+    )
+    return any(marker in text for marker in markers)
+
+
+def summarize_browser_output(text: str, max_items: int = 8) -> str:
+    """Build a short readable summary from a raw Playwright page dump."""
+    if not text:
+        return ""
+
+    url_match = re.search(r"Page URL:\s*(\S+)", text, re.IGNORECASE)
+    title_match = re.search(r"Page Title:\s*([^\n]+)", text, re.IGNORECASE)
+    status_match = re.search(r"HTTP status:\s*(\d+)", text, re.IGNORECASE)
+    url = url_match.group(1).strip() if url_match else ""
+    title = title_match.group(1).strip() if title_match else ""
+
+    snapshot_match = re.search(
+        r"###\s*Snapshot\s*```(?:yaml)?\s*([\s\S]*?)```", text, re.IGNORECASE
+    )
+    snapshot_text = snapshot_match.group(1) if snapshot_match else text
+    label_pattern = re.compile(
+        r'^\s*-\s*(?:heading|link|button|textbox|combobox|checkbox|tab|menuitem|paragraph)'
+        r'\s+"([^"]{2,120})"',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    highlights: list[str] = []
+    seen: set[str] = set()
+    for match in label_pattern.finditer(snapshot_text):
+        label = match.group(1).strip()
+        key = label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        highlights.append(label)
+        if len(highlights) >= max_items:
+            break
+
+    lines: list[str] = []
+    if title or url:
+        header = title or "Untitled page"
+        if status_match:
+            header = f"{header} (HTTP {status_match.group(1)})"
+        lines.append(f"Last page checked: {header}")
+    if url:
+        lines.append(url)
+    if highlights:
+        lines.append("")
+        lines.append("Visible page items:")
+        lines.extend(f"- {item}" for item in highlights)
+    return "\n".join(lines).strip()
+
+
 def extract_form_elements_from_snapshot(snapshot_text: str) -> list[dict[str, str]]:
     """
     Extract form input/select/button elements with their Playwright ref IDs from

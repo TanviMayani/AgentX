@@ -7,6 +7,7 @@ import {
 import ExecutionTimeline from "../components/ExecutionTimeline.jsx";
 import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
 import ResearchTelemetry from "../components/ResearchTelemetry.jsx";
+import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
 import { DownloadIcon, PlayIcon, RefreshIcon } from "../components/Icons.jsx";
 
@@ -333,9 +334,7 @@ export default function TasksPage({
                 {detailExecution?.final_answer && (
                   <div className="result-box">
                     <h3 className="sub-heading">Execution Result</h3>
-                    <p className="execution-answer">
-                      {detailExecution.final_answer}
-                    </p>
+                    <ResultText text={detailExecution.final_answer} />
                   </div>
                 )}
 

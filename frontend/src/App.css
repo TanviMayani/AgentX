@@ -952,6 +952,37 @@ textarea {
   white-space: pre-wrap;
 }
 
+.result-text {
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 0.4rem;
+  white-space: normal;
+}
+
+.result-text .result-line {
+  margin: 0 0 0.45rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.result-text .result-subheading {
+  margin: 0.6rem 0 0.3rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.result-text .result-list {
+  margin: 0 0 0.5rem;
+  padding-left: 1.15rem;
+  line-height: 1.5;
+}
+
+.result-text .result-list li {
+  margin-bottom: 0.2rem;
+  overflow-wrap: anywhere;
+}
+
 .reports-row {
   display: flex;
   flex-wrap: wrap;

@@ -70,7 +70,11 @@ from agents.browser_agent import (
     resume_browser_execution,
     run_browser_execution,
 )
-from services.research_helper import DEFAULT_MAX_PAGES
+from services.research_helper import (
+    DEFAULT_MAX_PAGES,
+    is_raw_browser_dump,
+    summarize_browser_output,
+)
 from agents.planner import OLLAMA_BASE_URL, OLLAMA_MODEL, run_task_planner
 from database import DATABASE_URL, SessionLocal, User, get_db, init_db
 from mcp_service import (
@@ -966,6 +970,24 @@ def _build_execution_response(
         except Exception:
             state_source = {}
     state_source = state_source or {}
+
+    checkpoint_answer = state_source.get("final_answer")
+    if final_answer in (None, "") and isinstance(checkpoint_answer, str) and checkpoint_answer.strip():
+        resolved_final_answer = checkpoint_answer.strip()
+    if resolved_final_answer and is_raw_browser_dump(resolved_final_answer):
+        cleaned_summary = summarize_browser_output(resolved_final_answer)
+        status_label = (task.status or "unknown").replace("_", " ")
+        if cleaned_summary:
+            resolved_final_answer = (
+                f"Task ended with status: {status_label}.\n"
+                "The AI summary was not generated for this run. "
+                f"Here is a short page summary instead.\n\n{cleaned_summary}"
+            )
+        else:
+            resolved_final_answer = (
+                f"Task ended with status: {status_label}. "
+                "The AI summary was not generated for this run."
+            )
 
     pages_visited = list(state_source.get("pages_visited") or [])
     if not pages_visited:
