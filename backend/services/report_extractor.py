@@ -165,6 +165,7 @@ def extract_structured_report_data(
         "- NEVER invent, guess, or fabricate URLs, dates, companies, numbers, or descriptions not present in the observations.\n"
         "- If a field is missing on a page, leave it as \"\" instead of guessing.\n"
         "- Always include a 'Source URL' column tracing each row back to its source URL when available.\n"
+        "- Keep the same row order as `collected_records` when records are provided.\n"
         "- Avoid duplicate rows.\n"
         "- If the observations are empty, errors, or lack meaningful website content, set has_sufficient_data=false and explain why.\n"
         f"- Keep columns <= {MAX_COLUMNS} and rows <= {MAX_ROWS}.\n"

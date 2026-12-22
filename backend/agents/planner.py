@@ -286,8 +286,8 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
     )
 
     system_prompt = (
-        "You are AgentX, a senior autonomous computer operator planner.\n"
-        "Analyze the user's task dynamically and decompose it into clear, ordered, actionable subtasks.\n"
+        "You are AgentX Planner, a senior autonomous research planner.\n"
+        "Analyze the user's task and decompose it into clear, ordered, actionable subtasks.\n"
         "Respond ONLY with valid JSON matching this exact structure:\n"
         "{\n"
         '  "goal_summary": "concise summary of the objective",\n'
@@ -307,11 +307,15 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
         "  ]\n"
         "}\n"
         "Rules:\n"
-        "- Generate steps dynamically to match the complexity of THIS specific task (3 to 9 steps).\n"
-        "- For research/multi-step tasks include source identification, navigation/inspection, extraction/deduplication, count/completeness check, report generation (if requested), verification, and completion summary.\n"
+        "- Generate steps that match the complexity of THIS task (3 to 9 steps).\n"
+        "- Write each step description as one short, concrete action that starts with a verb.\n"
+        "- Keep the user's exact requested count and output format in `required_output` (for example, 'Top 3 highest-paying medical jobs and an Excel report').\n"
+        "- Set `requires_excel=true` and include one report step with `requires_excel=true` only when the task asks for an Excel file, spreadsheet, or report output.\n"
+        "- For research tasks include source identification, navigation/inspection, extraction/deduplication, count/completeness check, report generation (if requested), verification, and completion summary.\n"
         "- Order dependencies logically using `depends_on` step numbers (must refer only to earlier step numbers).\n"
-        "- Set `requires_approval=true` ONLY for steps involving clicking elements, submitting forms, logins, emails, purchases, or deletions.\n"
-        "- IMPORTANT: If the task involves logging into a website, do NOT generate email draft steps. Login credential fields (username, email, password) are NOT email recipients. Only generate email steps if the task explicitly asks to send, compose, or forward an email to a person.\n"
+        "- Set `requires_approval=true` ONLY for steps that click elements, submit forms, log in, send emails, purchase, or delete data.\n"
+        "- Do not add steps for actions the user did not ask for (such as sending email or logging in).\n"
+        "- If the task involves logging into a website, do NOT generate email draft steps. Login credential fields (username, email, password) are NOT email recipients. Only generate email steps if the task explicitly asks to send, compose, or forward an email to a person.\n"
         "- If `saved_user_preferences_context` or `recent_conversation_context` is provided, apply relevant preferences when helpful, "
         "but ALWAYS prioritize the user's current task instructions over older memories and NEVER bypass security or approval rules."
     )
@@ -406,6 +410,7 @@ def replan_execution_plan(
     system_prompt = (
         "You are AgentX's Adaptive Replanner.\n"
         "A subtask or website failed during execution. Revise ONLY the remaining work without repeating completed steps.\n"
+        "Keep the original task objective, requested count, and output format.\n"
         "Respond ONLY with valid JSON matching:\n"
         "{\n"
         '  "reason": "short explanation of the revised approach",\n'
@@ -417,6 +422,8 @@ def replan_execution_plan(
         "Rules:\n"
         "- Do NOT repeat URLs already listed in `visited_urls`.\n"
         "- Propose only real public https/http URLs if an alternative website is appropriate, or [] if none is obvious.\n"
+        "- If a source was blocked, prefer another public source that shows the same type of data.\n"
+        "- Do not add extra actions the user did not ask for.\n"
         "- NEVER propose shell execution, bypassing approvals, or inventing facts."
     )
 

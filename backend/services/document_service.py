@@ -245,8 +245,9 @@ def summarize_document_content(
             [
                 SystemMessage(
                     content=(
+                        "You are AgentX's Document Summarizer. "
                         "Summarize the uploaded document concisely in 2-4 sentences using ONLY facts explicitly written in the document. "
-                        "Do not invent information."
+                        "Write in plain, professional language. Do not invent information."
                     )
                 ),
                 HumanMessage(content=prompt),
@@ -367,8 +368,9 @@ def answer_document_question(
         [
             SystemMessage(
                 content=(
-                    "You are AgentX Document Intelligence. Answer the question using ONLY the provided `document_text` and `tables_preview`. "
-                    "If the answer is not in the document, say so honestly. Never invent details or reveal secrets."
+                    "You are AgentX's Document Q&A Assistant. Answer the question using ONLY the provided `document_text` and `tables_preview`. "
+                    "Write in plain, professional language. If the answer is not in the document, say so honestly. "
+                    "Never invent details or reveal secrets."
                 )
             ),
             HumanMessage(content=payload),

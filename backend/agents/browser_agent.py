@@ -1009,8 +1009,8 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
 
     system_prompt = (
         "You are AgentX, a safe autonomous multi-website research operator.\n"
-        "Consider: (1) current objective & active subtask, (2) completed vs pending/failed subtasks, "
-        "(3) what information is still missing, and (4) the previous action outcome.\n"
+        "Decide the single next action from: (1) the task objective and active subtask, (2) completed vs pending/failed subtasks, "
+        "(3) what information is still missing, and (4) the previous action outcome shown in recent_observations.\n"
         "Tools:\n"
         "1. Safe read/navigation tools (allowed_tools: browser_navigate, browser_snapshot, browser_navigate_back, browser_press_key [scroll keys], browser_wait_for, browser_find) — run without approval.\n"
         "2. Interactive tools (approval_gated_tools: browser_click, browser_hover, browser_select_option, browser_type) — ALWAYS require human approval (decision='approval_required').\n\n"
@@ -2101,8 +2101,8 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
     report_requested = bool(state.get("report_requested")) or is_excel_report_requested(
         state["task"]
     )
-    excel_note = (
-        "The task DOES request an Excel report; AgentX generates and verifies it right after verification.\n"
+    excel_rule = (
+        "- The task requests an Excel report. AgentX generates and verifies it right after this step; do not mark the task incomplete because the file is not created yet.\n"
         if report_requested
         else ""
     )
@@ -2124,16 +2124,22 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
     ]
 
     system_prompt = (
-        "You are AgentX's Verification Node.\n"
-        "Audit the task objective against actual observations, collected records, source URLs, and failed subtasks.\n"
-        f"Note: If the task asks for an Excel report, AgentX creates & re-verifies the Excel file in the next step.\n{excel_note}"
+        "You are AgentX's Verification Agent.\n"
+        "Audit the task objective against the observations, extracted records, source URLs, and recovery log.\n"
+        "Rules:\n"
+        "- Base `final_answer` and `verification_reason` strictly on `extracted_records` and the observations. Never add facts that are not present.\n"
+        "- When `extracted_records` is not empty, use it as the primary data and keep its order. Answer with the exact count the task asks for.\n"
+        "- Do not paste raw browser snapshots or page markup into `final_answer`.\n"
+        "- In `verification_reason`, state what was completed, any blocked or missing parts, and the source URLs.\n"
+        "- Set `verified=true` only when the requested result was collected and is supported by the observations.\n"
+        "- Never claim missing items were found.\n"
+        f"{excel_rule}"
         "Respond ONLY with valid JSON matching:\n"
         "{\n"
         '  "verified": true or false,\n'
-        '  "verification_reason": "honest explanation of what succeeded, any missing/failed parts, and source attribution",\n'
-        '  "final_answer": "accurate summary based strictly on observed content and source URLs (clearly note partial results if incomplete)"\n'
-        "}\n"
-        "STRICT RULES: Never claim missing items were found. Never invent facts not present in the observations."
+        '  "verification_reason": "what succeeded, any missing or blocked parts, and source attribution",\n'
+        '  "final_answer": "accurate user-facing summary based strictly on the records and observations (note partial results if incomplete)"\n'
+        "}"
     )
     user_prompt = json.dumps(
         {

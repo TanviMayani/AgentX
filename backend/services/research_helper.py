@@ -442,6 +442,8 @@ def extract_page_records(
         "- Otherwise choose concise, clear field names that fit the task.\n"
         "- Extract ONLY real facts explicitly visible in the snapshot; ignore cookie notices, navigation menus, and ads.\n"
         "- If the page has a ranked table or numbered list (for example Rank | Specialty | Average), extract those rows in the exact order shown and copy the exact names and values. Do not skip higher ranks.\n"
+        "- If the task asks for a specific number of items (for example 'top 3'), extract at most that many top-ranked rows in the page's own order.\n"
+        "- Copy numbers exactly as shown, including currency symbols and commas.\n"
         "- If a field is missing from the page, use empty string \"\" — NEVER invent or guess values.\n"
         "- Every record MUST include \"source_url\" set to the provided page_url.\n"
         "- If the task asks to follow links, paginate, or collect across pages and relevant unvisited links exist in discovered_links, include up to 3 relevant URLs in relevant_next_urls.\n"

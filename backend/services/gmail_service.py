@@ -1098,7 +1098,9 @@ def recommend_and_generate_email_drafts(
             "- ONLY use `recipient_email` values present in `verified_observed_emails`.\n"
             "- NEVER invent or guess an email address! If no verified email exists in `verified_observed_emails`, set `recipient_email` to \"\" and explain honestly in `selection_reason`.\n"
             + report_instruction
-            + "- NEVER fabricate user degrees, resumes, companies worked at, or fake achievements; use only `sender_name` and `user_context`.\n"
+            + "- Use `current_date` for any date instead of placeholders like `[Date]`.\n"
+            "- Keep the tone professional, polite, and concise.\n"
+            "- NEVER fabricate user degrees, resumes, companies worked at, or fake achievements; use only `sender_name` and `user_context`.\n"
             "Respond ONLY with valid JSON:\n"
             '{"drafts": [{"company_name": "...", "recipient_email": "", "cc_emails": "", "bcc_emails": "", "subject": "...", "body": "...", "selection_reason": "...", "source_url": "..."}]}'
         )
@@ -1109,7 +1111,8 @@ def recommend_and_generate_email_drafts(
             "STRICT RULES:\n"
             "- Set `recipient_email` to the email address from `verified_observed_emails` (or \"\" if none provided).\n"
             "- Write a clear, concise Subject line and a polite, realistic email body signed with `sender_name` (and relevant preferences from `user_context` if applicable).\n"
-            "When drafting time-sensitive emails (such as leave requests), use the actual `current_date` instead of placeholders like `[Date]`.\n"
+            "- Use `current_date` for any date instead of placeholders like `[Date]`.\n"
+            "- Keep the tone professional, polite, and concise.\n"
             "- NEVER mention websites or research when the user simply asked to write/send an email.\n"
             "- Set `company_name` to a short label describing the email topic (e.g. 'Leave Request' or recipient organization if known) and `selection_reason` briefly explaining why this recipient was selected.\n"
             "Respond ONLY with valid JSON:\n"
