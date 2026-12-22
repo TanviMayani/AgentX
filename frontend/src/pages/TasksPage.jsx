@@ -9,18 +9,25 @@ import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
 import ResearchTelemetry from "../components/ResearchTelemetry.jsx";
 import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
+import TaskProgress from "../components/TaskProgress.jsx";
+import { ensureNotificationPermission } from "../utils/notifications.js";
 import { DownloadIcon, PlayIcon, RefreshIcon, TrashIcon } from "../components/Icons.jsx";
 
 export default function TasksPage({
   tasks,
   selectedTaskId,
   gmailStatus,
+  workingTaskIds = [],
   onConnectGmail,
   onSelectTask,
   onDataChanged,
   onNavigate,
   onDownloadReport,
 }) {
+  const isTaskWorking = (task) =>
+    workingTaskIds.includes(task.id) ||
+    task.status === "running" ||
+    task.status === "planning";
   const [detailTask, setDetailTask] = useState(null);
   const [detailExecution, setDetailExecution] = useState(null);
   const [detailReports, setDetailReports] = useState([]);
@@ -112,21 +119,26 @@ export default function TasksPage({
     }
   };
 
-  const handleExecuteTask = async (taskId) => {
-    if (actionBusy) return;
-    setActionBusy(true);
+  const handleExecuteTask = (taskId) => {
+    if (actionBusy || workingTaskIds.includes(taskId)) return;
     setError("");
     setNotice("");
-    try {
-      await tasksApi.execute(taskId, 80, 30);
-      await loadTaskDetails(taskId);
-      if (onDataChanged) await onDataChanged();
-      setNotice(`Task #${taskId} execution updated.`);
-    } catch (err) {
-      setError(extractApiError(err, "Failed to execute task."));
-    } finally {
-      setActionBusy(false);
-    }
+    ensureNotificationPermission();
+    window.dispatchEvent(
+      new CustomEvent("agentx:task-started", { detail: { taskId } })
+    );
+    setNotice(
+      `Task #${taskId} is running in the background. You can leave this page and keep working.`
+    );
+    tasksApi
+      .execute(taskId, 80, 30)
+      .then(async () => {
+        await loadTaskDetails(taskId, { silent: true });
+        if (onDataChanged) await onDataChanged();
+      })
+      .catch((err) => {
+        setError(extractApiError(err, "Failed to execute task."));
+      });
   };
 
   const handleStopTask = async (taskId) => {
@@ -239,18 +251,13 @@ export default function TasksPage({
                 <thead>
                   <tr>
                     <th>ID</th>
-                    <th>Description</th>
+                    <th>Task &amp; Progress</th>
                     <th>Status</th>
-                    <th>Progress</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {tasks.map((task) => {
-                    const steps = task.plan || [];
-                    const completedCount = steps.filter(
-                      (s) => s.status === "completed"
-                    ).length;
                     const isSelected = selectedTaskId === task.id;
                     return (
                       <tr
@@ -259,16 +266,16 @@ export default function TasksPage({
                       >
                         <td>#{task.id}</td>
                         <td className="desc-cell">
-                          <span>{task.task_description}</span>
+                          <span className="task-title-text">{task.task_description}</span>
                           <span className="task-row-date">
                             {new Date(task.created_at).toLocaleString()}
                           </span>
+                          <div className="task-row-progress">
+                            <TaskProgress task={task} compact />
+                          </div>
                         </td>
                         <td>
                           <StatusPill status={task.status} />
-                        </td>
-                        <td className="task-progress-cell">
-                          {completedCount}/{steps.length} steps
                         </td>
                         <td>
                           <div className="action-row">
@@ -277,7 +284,7 @@ export default function TasksPage({
                               className="secondary-button"
                               onClick={() => handleViewDetails(task.id)}
                             >
-                              View Details
+                              Details
                             </button>
                             <button
                               type="button"
@@ -320,6 +327,15 @@ export default function TasksPage({
 
                 <p className="task-quote">{detailTask.task_description}</p>
 
+                <TaskProgress
+                  task={{
+                    ...detailTask,
+                    plan: detailTask.plan?.length
+                      ? detailTask.plan
+                      : detailExecution?.steps || [],
+                  }}
+                />
+
                 <div className="detail-actions">
                   {(detailTask.status === "running" ||
                     detailTask.status === "planning") && (
@@ -333,7 +349,7 @@ export default function TasksPage({
                     </button>
                   )}
 
-                  {detailTask.status !== "running" && (
+                  {!isTaskWorking(detailTask) && (
                     <button
                       type="button"
                       className="primary-button icon-button"
@@ -342,14 +358,25 @@ export default function TasksPage({
                     >
                       <PlayIcon size={15} />
                       <span>
-                        {actionBusy
-                          ? "Working..."
-                          : detailTask.status === "planned"
-                            ? "Execute Task"
-                            : "Re-run Task"}
+                        {detailTask.status === "planned"
+                          ? "Execute Task"
+                          : "Re-run Task"}
                       </span>
                     </button>
                   )}
+
+                  {isTaskWorking(detailTask) &&
+                    detailTask.status !== "running" &&
+                    detailTask.status !== "planning" && (
+                      <button
+                        type="button"
+                        className="primary-button icon-button"
+                        disabled
+                      >
+                        <span className="working-spinner" aria-hidden="true" />
+                        <span>Starting in background...</span>
+                      </button>
+                    )}
 
                   {detailTask.status === "completed" && (
                     <button
@@ -372,7 +399,7 @@ export default function TasksPage({
                     </button>
                   )}
 
-                  {detailTask.status !== "running" && (
+                  {detailTask.status !== "running" && !isTaskWorking(detailTask) && (
                     <button
                       type="button"
                       className="reject-button icon-button"

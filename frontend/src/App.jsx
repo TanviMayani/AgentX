@@ -15,6 +15,7 @@ import {
   tasksApi,
 } from "./api/client.js";
 import AuthView from "./components/AuthView.jsx";
+import { notifyTaskFinished } from "./utils/notifications.js";
 import {
   ApprovalsIcon,
   AssistantIcon,
@@ -73,9 +74,12 @@ export default function App() {
   const [loadingDashboard, setLoadingDashboard] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
   const [approvalBanner, setApprovalBanner] = useState(null);
+  const [workingTaskIds, setWorkingTaskIds] = useState([]);
   const refreshInFlightRef = useRef(false);
   const seenPendingKeysRef = useRef(new Set());
   const initialPendingBaselineRef = useRef(false);
+  const workingTaskIdsRef = useRef(new Set());
+  const taskStatusRef = useRef(new Map());
 
   // Restore existing JWT session on initial mount using GET /auth/me.
   useEffect(() => {
@@ -149,6 +153,9 @@ export default function App() {
     setApprovalBanner(null);
     seenPendingKeysRef.current = new Set();
     initialPendingBaselineRef.current = false;
+    workingTaskIdsRef.current = new Set();
+    taskStatusRef.current = new Map();
+    setWorkingTaskIds([]);
     setActivePage("overview");
     setMobileNavOpen(false);
   }, []);
@@ -185,7 +192,38 @@ export default function App() {
           gmailApi.getStatus(),
           emailsApi.list(),
         ]);
-        setTasks(taskList || []);
+        const safeTaskList = taskList || [];
+        setTasks(safeTaskList);
+        const working = workingTaskIdsRef.current;
+        const prevStatuses = taskStatusRef.current;
+        const existingIds = new Set(safeTaskList.map((t) => t.id));
+        const justFinished = [];
+        const finishedStatuses = [
+          "completed",
+          "partial",
+          "failed",
+          "rejected",
+          "expired",
+          "approval_required",
+        ];
+        for (const t of safeTaskList) {
+          if (["running", "planning"].includes(t.status)) {
+            working.add(t.id);
+          }
+          if (finishedStatuses.includes(t.status) && working.has(t.id)) {
+            working.delete(t.id);
+            justFinished.push(t);
+          }
+          prevStatuses.set(t.id, t.status);
+        }
+        for (const id of Array.from(working)) {
+          if (!existingIds.has(id) && prevStatuses.has(id)) {
+            working.delete(id);
+            prevStatuses.delete(id);
+          }
+        }
+        setWorkingTaskIds(Array.from(working));
+        justFinished.forEach((t) => notifyTaskFinished(t));
         setApprovals(approvalList || []);
         setReports(reportList || []);
         setSystemStatus(sysStatus || null);
@@ -287,6 +325,18 @@ export default function App() {
     };
   }, [user, refreshDashboardData]);
 
+  useEffect(() => {
+    if (!user) return undefined;
+    const handleTaskStarted = (event) => {
+      const taskId = event?.detail?.taskId;
+      if (!taskId) return;
+      workingTaskIdsRef.current.add(taskId);
+      setWorkingTaskIds(Array.from(workingTaskIdsRef.current));
+    };
+    window.addEventListener("agentx:task-started", handleTaskStarted);
+    return () => window.removeEventListener("agentx:task-started", handleTaskStarted);
+  }, [user]);
+
   const handleAuthenticated = (responseData) => {
     const { access_token: accessToken, user: authenticatedUser } = responseData;
     localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
@@ -338,6 +388,9 @@ export default function App() {
   const totalPendingApprovals = approvals.length + pendingEmailCount;
   const activeRunningTasks = tasks.filter((t) =>
     ["running", "planning"].includes(t.status)
+  );
+  const workingIds = Array.from(
+    new Set([...activeRunningTasks.map((t) => t.id), ...workingTaskIds])
   );
 
   const handleAddMemory = async (memoryText, category) => {
@@ -470,17 +523,20 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
-            {activeRunningTasks.length > 0 && (
+            {workingIds.length > 0 && (
               <button
                 type="button"
                 className="live-pill live-pill-running"
-                onClick={() => handleSelectTask(activeRunningTasks[0].id)}
+                onClick={() => handleSelectTask(workingIds[0])}
                 title="View live progress"
               >
-                Running: Task #{activeRunningTasks[0].id}
-                {activeRunningTasks.length > 1
-                  ? ` (+${activeRunningTasks.length - 1})`
-                  : ""}
+                <span className="working-spinner" aria-hidden="true" />
+                <span>
+                  AgentX is working… Task #{workingIds[0]}
+                  {workingIds.length > 1
+                    ? ` (+${workingIds.length - 1})`
+                    : ""}
+                </span>
               </button>
             )}
 
@@ -590,6 +646,7 @@ export default function App() {
               tasks={tasks}
               selectedTaskId={selectedTaskId}
               gmailStatus={gmailStatus}
+              workingTaskIds={workingIds}
               onConnectGmail={handleConnectGmail}
               onSelectTask={setSelectedTaskId}
               onDataChanged={refreshDashboardData}

@@ -11,6 +11,7 @@ import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
 import { DownloadIcon, PlayIcon, TrashIcon } from "../components/Icons.jsx";
 import { formatStepResult } from "../utils/formatStepResult.js";
+import { ensureNotificationPermission } from "../utils/notifications.js";
 
 const SAMPLE_PROMPTS = [
   "Open https://example.com and explain what the website contains.",
@@ -222,6 +223,10 @@ export default function AssistantPage({
             ? { ops: 40, pages: 15 }
             : { ops: 80, pages: 30 };
 
+      ensureNotificationPermission();
+      window.dispatchEvent(
+        new CustomEvent("agentx:task-started", { detail: { taskId: created.id } })
+      );
       setPhaseLabel("Executing multi-page research & report workflow via Playwright MCP...");
       await tasksApi.execute(created.id, budgetConfig.ops, budgetConfig.pages);
 

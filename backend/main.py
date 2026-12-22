@@ -641,9 +641,48 @@ def read_current_user(current_user: User = Depends(get_current_user)):
     }
 
 
+def _live_task_plan(task: Task) -> list[TaskStepResponse] | None:
+    """Return the latest live subtask plan from the checkpoint while a task runs."""
+    if task.status != "running":
+        return None
+    try:
+        ckpt = postgres_checkpointer.get_tuple(
+            {"configurable": {"thread_id": get_task_thread_id(task.id)}}
+        )
+    except Exception:
+        return None
+    if not ckpt or not isinstance(ckpt.checkpoint, dict):
+        return None
+    state = ckpt.checkpoint.get("channel_values") or {}
+    subtasks = list(state.get("subtasks") or [])
+    if not subtasks:
+        return None
+    live_steps: list[TaskStepResponse] = []
+    for idx, st in enumerate(subtasks):
+        if not isinstance(st, dict):
+            continue
+        live_steps.append(
+            TaskStepResponse(
+                id=-(idx + 1),
+                step_number=int(st.get("step_number") or (idx + 1)),
+                description=str(st.get("description") or ""),
+                status=str(st.get("status") or "pending"),
+                result=str(st.get("result") or "") or None,
+                created_at=task.updated_at,
+            )
+        )
+    return live_steps or None
+
+
 def _serialize_task(task: Task) -> TaskResponse:
     """Convert a Task ORM instance and its ordered steps into a TaskResponse."""
     ordered_steps = sorted(task.steps, key=lambda step: step.step_number)
+    live_plan = _live_task_plan(task)
+    plan = (
+        live_plan
+        if live_plan
+        else [TaskStepResponse.model_validate(step) for step in ordered_steps]
+    )
     return TaskResponse(
         id=task.id,
         user_id=task.user_id,
@@ -651,7 +690,7 @@ def _serialize_task(task: Task) -> TaskResponse:
         status=task.status,
         created_at=task.created_at,
         updated_at=task.updated_at,
-        plan=[TaskStepResponse.model_validate(step) for step in ordered_steps],
+        plan=plan,
     )
 
 

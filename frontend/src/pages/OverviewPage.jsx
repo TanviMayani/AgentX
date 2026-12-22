@@ -1,4 +1,5 @@
 import StatusPill from "../components/StatusPill.jsx";
+import TaskProgress from "../components/TaskProgress.jsx";
 import {
   ApprovalsIcon,
   CheckIcon,
@@ -136,6 +137,9 @@ export default function OverviewPage({
                       {new Date(task.created_at).toLocaleString()} ·{" "}
                       {task.plan?.length || 0} step(s)
                     </span>
+                    <div className="overview-task-progress">
+                      <TaskProgress task={task} compact />
+                    </div>
                   </div>
                   <StatusPill status={task.status} />
                 </li>
