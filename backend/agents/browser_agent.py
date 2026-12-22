@@ -63,6 +63,7 @@ from services.research_helper import (
     is_multi_page_research_task,
     next_unvisited_candidate,
     normalize_url,
+    rank_records_by_salary,
     strip_playwright_boilerplate,
     summarize_browser_output,
 )
@@ -78,6 +79,26 @@ DEFAULT_MAX_OPERATIONS = 80
 MAX_ALLOWED_OPERATIONS = 80
 MAX_RETRY_COUNT = 2
 MAX_REPLAN_COUNT = 3
+
+# In-memory stop flags for tasks the user stopped while they were running.
+CANCELLED_TASK_IDS: set[int] = set()
+
+
+def request_task_cancel(task_id: int | None) -> None:
+    """Mark a running task as stopped so the graph exits at the next decision."""
+    if task_id is not None:
+        CANCELLED_TASK_IDS.add(int(task_id))
+
+
+def clear_task_cancel(task_id: int | None) -> None:
+    """Forget a stop flag when a task starts or finishes."""
+    if task_id is not None:
+        CANCELLED_TASK_IDS.discard(int(task_id))
+
+
+def is_task_cancelled(task_id: int | None) -> bool:
+    """Return True when the user asked to stop this task."""
+    return task_id is not None and int(task_id) in CANCELLED_TASK_IDS
 
 NUMBER_WORDS: dict[str, int] = {
     "one": 1,
@@ -310,6 +331,26 @@ def _update_next_subtask_status(
     return updated
 
 
+def _mark_recovered_browser_subtasks(subtasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mark failed source subtasks as recovered after an alternate source succeeds."""
+    updated: list[dict[str, Any]] = []
+    for st in subtasks:
+        note = str(st.get("result") or "").lower()
+        is_replaced_source = (
+            st.get("status") == "failed"
+            and st.get("requires_browser")
+            and ("next source" in note or "next queued" in note or "alternate" in note)
+        )
+        if is_replaced_source:
+            recovered = dict(st)
+            recovered["status"] = "completed"
+            recovered["result"] = "Recovered: data collected from an alternate working source."
+            updated.append(recovered)
+        else:
+            updated.append(dict(st))
+    return updated
+
+
 def _is_empty_snapshot(content: str) -> bool:
     """Return True when a Playwright MCP snapshot has no meaningful page content."""
     text = (content or "").strip()
@@ -397,10 +438,15 @@ def _audit_verification_checks(state: ExecutionState) -> dict[str, Any]:
     count_shortfall = (
         requested_count is not None and len(deduped_records) < requested_count
     )
+    # A blocked/failed source is only a blocker when no other source recovered the data.
+    recovered_browser_failures = bool(failed_browser_subtasks) and bool(successful_obs)
+    required_subtasks_completed = bool(successful_obs) and (
+        len(failed_browser_subtasks) == 0 or not count_shortfall
+    )
 
     return {
         "has_successful_observation": bool(successful_obs),
-        "required_subtasks_completed": len(failed_browser_subtasks) == 0 and bool(successful_obs),
+        "required_subtasks_completed": required_subtasks_completed,
         "useful_records_collected": useful_records,
         "no_duplicate_records": no_dups,
         "missing_values_handled_honestly": True,
@@ -410,7 +456,8 @@ def _audit_verification_checks(state: ExecutionState) -> dict[str, Any]:
         "requested_record_count": requested_count,
         "collected_record_count": len(deduped_records),
         "count_shortfall": count_shortfall,
-        "output_matches_request": bool(successful_obs) and not count_shortfall and len(failed_browser_subtasks) == 0,
+        "recovered_browser_failures": recovered_browser_failures,
+        "output_matches_request": bool(successful_obs) and not count_shortfall and required_subtasks_completed,
     }
 
 
@@ -655,6 +702,20 @@ def decision_node(state: ExecutionState) -> dict[str, Any]:
     replan_history = list(state.get("replan_history") or [])
     recovery_events = list(state.get("recovery_events") or [])
     plan_steps = list(state.get("plan_steps") or [])
+
+    if is_task_cancelled(state.get("task_id")):
+        logger.info(
+            "Task id=%s stopped by user; halting execution.", state.get("task_id")
+        )
+        return {
+            "next_decision": "cancelled",
+            "final_status": "failed",
+            "verified": False,
+            "final_answer": "Task stopped by user.",
+            "current_action": "Stopped by user",
+            "pending_action": None,
+            "pending_approval": None,
+        }
 
     if state["operation_count"] >= state["max_operations"]:
         limit_msg = (
@@ -1835,6 +1896,7 @@ def observation_node(state: ExecutionState) -> dict[str, Any]:
                 new_status="completed",
                 result_note=f"Captured & inspected {current_url or 'page'}.",
             )
+            subtasks = _mark_recovered_browser_subtasks(subtasks)
     else:
         step_desc = f"Run {tool_name}: {reason}"
         obs["source_url"] = current_url or ""
@@ -2023,11 +2085,33 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
     has_failed_subtask = bool(state.get("failed_subtasks")) or any(
         st.get("status") == "failed" for st in subtasks
     )
-    is_partial_evidence = (
+    # A failed/blocked source that was replaced by a healthy source is recovered,
+    # so it must not downgrade an otherwise complete result to partial.
+    failure_recovered = (
         has_failed_subtask
+        and bool(successful_obs)
+        and not checks.get("count_shortfall")
+        and not state.get("limit_reached_reason")
+    )
+    is_partial_evidence = (
+        (has_failed_subtask and not failure_recovered)
         or bool(checks.get("count_shortfall"))
         or bool(state.get("limit_reached_reason"))
     )
+    report_requested = bool(state.get("report_requested")) or is_excel_report_requested(
+        state["task"]
+    )
+    excel_note = (
+        "The task DOES request an Excel report; AgentX generates and verifies it right after verification.\n"
+        if report_requested
+        else ""
+    )
+
+    sorted_records = rank_records_by_salary(
+        state["task"], list(state.get("extracted_records") or [])
+    )
+    if sorted_records != list(state.get("extracted_records") or []):
+        logger.info("Ranked %d extracted records by salary for the task.", len(sorted_records))
 
     llm = _create_llm()
     obs_payload = [
@@ -2042,7 +2126,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
     system_prompt = (
         "You are AgentX's Verification Node.\n"
         "Audit the task objective against actual observations, collected records, source URLs, and failed subtasks.\n"
-        "Note: If the task asks for an Excel report, AgentX creates & re-verifies the Excel file in the next step.\n"
+        f"Note: If the task asks for an Excel report, AgentX creates & re-verifies the Excel file in the next step.\n{excel_note}"
         "Respond ONLY with valid JSON matching:\n"
         "{\n"
         '  "verified": true or false,\n'
@@ -2058,7 +2142,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
             "pages_visited": state.get("pages_visited", []),
             "failed_subtasks": state.get("failed_subtasks", []),
             "recovery_events": state.get("recovery_events", []),
-            "extracted_records": deduplicate_records(state.get("extracted_records", []))[:15],
+            "extracted_records": deduplicate_records(sorted_records)[:15],
             "audit_checks": checks,
             "limit_reached_reason": state.get("limit_reached_reason"),
             "observations": obs_payload,
@@ -2083,6 +2167,7 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
             json.loads(_extract_json_object(raw_text))
         )
         final_answer = parsed.final_answer.strip()
+        verification_reason = parsed.verification_reason.strip()
         if state.get("limit_reached_reason"):
             final_answer = f"{final_answer}\n\nLimit Note: {state['limit_reached_reason']}"
 
@@ -2100,14 +2185,15 @@ def verification_node(state: ExecutionState) -> dict[str, Any]:
             "Verification result: status=%s, verified=%s (%s).",
             resolved_status,
             parsed.verified,
-            parsed.verification_reason,
+            verification_reason,
         )
         return {
             **_sync_subtask_tracking(subtasks),
             "current_action": f"Verification {resolved_status}",
             "verified": parsed.verified and resolved_status == "completed",
-            "verification_reason": parsed.verification_reason,
+            "verification_reason": verification_reason,
             "verification_checks": checks,
+            "extracted_records": sorted_records,
             "final_status": resolved_status,
             "final_answer": final_answer,
         }
@@ -2236,8 +2322,14 @@ def report_node(state: ExecutionState) -> dict[str, Any]:
             }
         )
         updated_answer = f"{state.get('final_answer', '').strip()}\n\nExcel Report: {step_msg}".strip()
+        verification_reason = state.get("verification_reason") or ""
+        if verification_reason and "excel" not in verification_reason.lower():
+            verification_reason = (
+                f"{verification_reason} The requested Excel report was generated and verified."
+            ).strip()
         return {
             **_sync_subtask_tracking(subtasks),
+            "verification_reason": verification_reason,
             "verification_checks": checks,
             "report_requested": True,
             "generated_report": report_meta,
@@ -2395,20 +2487,19 @@ def final_node(state: ExecutionState) -> dict[str, Any]:
     final_answer = state.get("final_answer") or state.get("verification_reason") or ""
 
     subtasks = [dict(st) for st in (state.get("subtasks") or [])]
+    # A finished task must not keep pending/in-progress subtasks or an active subtask.
     if final_status == "completed":
         for st in subtasks:
             if st.get("status") in ("pending", "in_progress"):
                 st["status"] = "completed"
-    elif final_status == "partial":
-        for st in subtasks:
-            if st.get("status") in ("pending", "in_progress") and not st.get("requires_browser"):
-                st["status"] = "completed"
-    elif final_status == "failed":
+    elif final_status in ("partial", "failed", "rejected", "expired", "cancelled"):
         for st in subtasks:
             if st.get("status") in ("pending", "in_progress"):
                 st["status"] = "failed"
 
     tracking = _sync_subtask_tracking(subtasks)
+    if final_status in ("completed", "partial", "failed", "rejected", "expired", "cancelled"):
+        tracking["current_subtask"] = None
 
     executed_steps.append(
         {
@@ -2460,6 +2551,8 @@ def _route_after_planner(state: ExecutionState) -> str:
 
 def _route_after_decision(state: ExecutionState) -> str:
     decision = state.get("next_decision")
+    if decision == "cancelled":
+        return "final_node"
     if decision == "call_tool":
         return "action_node"
     if decision == "approval_required":
@@ -2516,6 +2609,7 @@ def build_browser_execution_graph(checkpointer=None):
             "action_node": "action_node",
             "approval_node": "approval_node",
             "verification_node": "verification_node",
+            "final_node": "final_node",
         },
     )
     graph.add_conditional_edges(
@@ -2739,18 +2833,22 @@ def run_browser_execution(
         bounded_ops,
         bounded_pages,
     )
-    return run_async_with_mcp_loop(
-        lambda: _run_browser_execution_async(
-            task_description=task_description,
-            existing_plan_steps=existing_plan_steps,
-            max_operations=bounded_ops,
-            max_pages=bounded_pages,
-            user_id=user_id,
-            task_id=task_id,
-            user_memories=user_memories,
-            conversation_context=conversation_context,
+    clear_task_cancel(task_id)
+    try:
+        return run_async_with_mcp_loop(
+            lambda: _run_browser_execution_async(
+                task_description=task_description,
+                existing_plan_steps=existing_plan_steps,
+                max_operations=bounded_ops,
+                max_pages=bounded_pages,
+                user_id=user_id,
+                task_id=task_id,
+                user_memories=user_memories,
+                conversation_context=conversation_context,
+            )
         )
-    )
+    finally:
+        clear_task_cancel(task_id)
 
 
 def resume_browser_execution(

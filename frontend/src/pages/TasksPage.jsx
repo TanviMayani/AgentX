@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   extractApiError,
   reportsApi,
@@ -9,7 +9,7 @@ import InlineEmailApproval from "../components/InlineEmailApproval.jsx";
 import ResearchTelemetry from "../components/ResearchTelemetry.jsx";
 import ResultText from "../components/ResultText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
-import { DownloadIcon, PlayIcon, RefreshIcon } from "../components/Icons.jsx";
+import { DownloadIcon, PlayIcon, RefreshIcon, TrashIcon } from "../components/Icons.jsx";
 
 export default function TasksPage({
   tasks,
@@ -28,14 +28,20 @@ export default function TasksPage({
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const detailRequestRef = useRef(0);
+  const detailPanelRef = useRef(null);
 
   const loadTaskDetails = async (taskId, { silent = false } = {}) => {
     if (!taskId) {
+      detailRequestRef.current += 1;
       setDetailTask(null);
       setDetailExecution(null);
       setDetailReports([]);
       return;
     }
+
+    const requestId = detailRequestRef.current + 1;
+    detailRequestRef.current = requestId;
 
     if (!silent) {
       setLoadingDetail(true);
@@ -47,61 +53,64 @@ export default function TasksPage({
         tasksApi.getExecution(taskId),
         reportsApi.listByTask(taskId),
       ]);
+      // Ignore late responses from an older poll or a previously selected task.
+      if (requestId !== detailRequestRef.current) return;
       setDetailTask(taskData);
       setDetailExecution(execData);
       setDetailReports(reportData || []);
     } catch (err) {
+      if (requestId !== detailRequestRef.current) return;
       if (!silent) {
         setError(extractApiError(err, "Could not load task details."));
       }
     } finally {
-      if (!silent) {
+      if (!silent && requestId === detailRequestRef.current) {
         setLoadingDetail(false);
       }
     }
   };
 
   useEffect(() => {
+    setDetailTask(null);
+    setDetailExecution(null);
+    setDetailReports([]);
     if (selectedTaskId) {
       loadTaskDetails(selectedTaskId);
+    } else {
+      detailRequestRef.current += 1;
     }
   }, [selectedTaskId]);
 
-  const selectedTaskSummary = tasks.find((t) => t.id === selectedTaskId);
-  const selectedStatus =
-    detailTask?.id === selectedTaskId
-      ? detailTask.status
-      : selectedTaskSummary?.status;
-
+  // Keep the open task synced with the server in real time, for every status.
   useEffect(() => {
     if (!selectedTaskId) return;
-    const isTaskActive =
-      actionBusy ||
-      selectedStatus === "running" ||
-      selectedStatus === "planning";
-    if (!isTaskActive) return;
 
-    const pollTimer = window.setInterval(() => {
+    const poll = () => {
       if (!document.hidden) {
         loadTaskDetails(selectedTaskId, { silent: true });
       }
-    }, 2500);
+    };
+
+    const pollTimer = window.setInterval(poll, 2500);
+    const handleVisibility = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       window.clearInterval(pollTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [selectedTaskId, selectedStatus, actionBusy]);
+  }, [selectedTaskId]);
 
-  useEffect(() => {
-    if (
-      selectedTaskId &&
-      selectedTaskSummary?.status &&
-      detailTask?.id === selectedTaskId &&
-      selectedTaskSummary.status !== detailTask.status
-    ) {
-      loadTaskDetails(selectedTaskId, { silent: true });
+  const handleViewDetails = (taskId) => {
+    onSelectTask(taskId);
+    if (window.matchMedia("(max-width: 1024px)").matches) {
+      window.requestAnimationFrame(() => {
+        detailPanelRef.current?.scrollIntoView({ block: "start" });
+      });
     }
-  }, [selectedTaskId, selectedTaskSummary?.status]);
+  };
 
   const handleExecuteTask = async (taskId) => {
     if (actionBusy) return;
@@ -132,6 +141,30 @@ export default function TasksPage({
       setNotice(`Task #${taskId} was stopped.`);
     } catch (err) {
       setError(extractApiError(err, "Could not stop task."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDeleteTask = async (taskId) => {
+    if (actionBusy) return;
+    const ok = window.confirm(
+      `Delete task #${taskId}? Its steps, approvals, reports, and saved checkpoints will be removed.`
+    );
+    if (!ok) return;
+    setActionBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await tasksApi.remove(taskId);
+      const remaining = tasks.filter((t) => t.id !== taskId);
+      if (selectedTaskId === taskId) {
+        onSelectTask(remaining[0]?.id ?? null);
+      }
+      if (onDataChanged) await onDataChanged();
+      setNotice(`Task #${taskId} deleted.`);
+    } catch (err) {
+      setError(extractApiError(err, "Could not delete task."));
     } finally {
       setActionBusy(false);
     }
@@ -198,18 +231,17 @@ export default function TasksPage({
           </button>
         </section>
       ) : (
-        <div className="tasks-layout">
-          <section className="panel">
+        <div className={`tasks-layout ${selectedTaskId ? "has-selection" : ""}`}>
+          <section className="panel tasks-table-panel">
             <h2 className="panel-title">Tasks ({tasks.length})</h2>
             <div className="task-table-wrap">
-              <table className="data-table">
+              <table className="data-table tasks-table">
                 <thead>
                   <tr>
                     <th>ID</th>
                     <th>Description</th>
                     <th>Status</th>
                     <th>Progress</th>
-                    <th>Created</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -226,24 +258,38 @@ export default function TasksPage({
                         className={isSelected ? "selected-row" : ""}
                       >
                         <td>#{task.id}</td>
-                        <td className="desc-cell">{task.task_description}</td>
+                        <td className="desc-cell">
+                          <span>{task.task_description}</span>
+                          <span className="task-row-date">
+                            {new Date(task.created_at).toLocaleString()}
+                          </span>
+                        </td>
                         <td>
                           <StatusPill status={task.status} />
                         </td>
-                        <td>
+                        <td className="task-progress-cell">
                           {completedCount}/{steps.length} steps
                         </td>
-                        <td className="date-cell">
-                          {new Date(task.created_at).toLocaleString()}
-                        </td>
                         <td>
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => onSelectTask(task.id)}
-                          >
-                            View Details
-                          </button>
+                          <div className="action-row">
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => handleViewDetails(task.id)}
+                            >
+                              View Details
+                            </button>
+                            <button
+                              type="button"
+                              className="reject-button icon-button"
+                              disabled={actionBusy}
+                              title={`Delete task #${task.id}`}
+                              aria-label={`Delete task #${task.id}`}
+                              onClick={() => handleDeleteTask(task.id)}
+                            >
+                              <TrashIcon size={14} />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -253,7 +299,7 @@ export default function TasksPage({
             </div>
           </section>
 
-          <section className="panel">
+          <section className="panel tasks-detail-panel" ref={detailPanelRef}>
             {!selectedTaskId ? (
               <p className="empty-text">
                 Select a task from the table to view its plan, execution timeline, and reports.
@@ -269,7 +315,7 @@ export default function TasksPage({
                       Created {new Date(detailTask.created_at).toLocaleString()}
                     </p>
                   </div>
-                  <StatusPill status={detailExecution?.status || detailTask.status} />
+                  <StatusPill status={detailTask.status} />
                 </div>
 
                 <p className="task-quote">{detailTask.task_description}</p>
@@ -325,10 +371,24 @@ export default function TasksPage({
                       Review Pending Approval
                     </button>
                   )}
+
+                  {detailTask.status !== "running" && (
+                    <button
+                      type="button"
+                      className="reject-button icon-button"
+                      disabled={actionBusy}
+                      onClick={() => handleDeleteTask(detailTask.id)}
+                    >
+                      <TrashIcon size={14} />
+                      <span>Delete Task</span>
+                    </button>
+                  )}
                 </div>
 
                 {detailExecution && (
-                  <ResearchTelemetry execution={detailExecution} />
+                  <ResearchTelemetry
+                    execution={{ ...detailExecution, status: detailTask.status }}
+                  />
                 )}
 
                 {detailExecution?.final_answer && (
@@ -354,7 +414,10 @@ export default function TasksPage({
                   <h3 className="sub-heading">Execution Timeline</h3>
                   <ExecutionTimeline
                     task={detailTask}
-                    execution={detailExecution}
+                    execution={{
+                      ...detailExecution,
+                      status: detailTask.status,
+                    }}
                     steps={detailTask.plan || []}
                   />
                 </div>

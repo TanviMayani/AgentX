@@ -7,7 +7,6 @@ without repeating already-completed steps.
 """
 
 from collections.abc import Iterator, Sequence
-from datetime import datetime, timezone
 import logging
 from typing import Any
 

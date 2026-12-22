@@ -280,6 +280,81 @@ def extract_form_elements_from_snapshot(snapshot_text: str) -> list[dict[str, st
     return elements
 
 
+RANKED_TASK_RE = re.compile(
+    r"\b(top|highest|best|most\s+paid|highest[- ]paid|high[- ]paying|"
+    r"highest[- ]paying|top[- ]paying|best[- ]paying|rank(?:ed|ing)?|leading)\b",
+    re.IGNORECASE,
+)
+SALARY_KEY_HINTS = ("salary", "pay", "compensation", "income", "wage")
+MONEY_VALUE_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*([km])?\b", re.IGNORECASE)
+
+
+def _parse_money_value(value: Any) -> float | None:
+    """Parse a salary-like value such as '$829,161', '374000', or '$374K'."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    match = MONEY_VALUE_RE.search(text)
+    if not match:
+        return None
+    try:
+        amount = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    unit = (match.group(2) or "").lower()
+    if unit == "k":
+        amount *= 1_000
+    elif unit == "m":
+        amount *= 1_000_000
+    return amount
+
+
+def rank_records_by_salary(
+    task_description: str,
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Sort records by a salary/pay column from high to low when the task asks for a
+    top/highest-paid ranking. Records without a readable salary stay at the end.
+    """
+    if not records or not RANKED_TASK_RE.search(task_description or ""):
+        return records
+
+    salary_key: str | None = None
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for key in rec.keys():
+            key_lower = str(key).lower()
+            if key_lower == "source_url":
+                continue
+            if any(hint in key_lower for hint in SALARY_KEY_HINTS):
+                salary_key = key
+                break
+        if salary_key:
+            break
+    if salary_key is None:
+        return records
+
+    indexed = list(enumerate(records))
+    parsed = {idx: _parse_money_value(rec.get(salary_key)) for idx, rec in indexed if isinstance(rec, dict)}
+    if sum(1 for value in parsed.values() if value is not None) < 2:
+        return records
+
+    def sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, float, int]:
+        idx, _ = item
+        value = parsed.get(idx)
+        if value is None:
+            return (1, 0.0, idx)
+        return (0, -value, idx)
+
+    return [rec for _, rec in sorted(indexed, key=sort_key)]
+
+
 def deduplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Remove duplicate extracted records across pages while preserving insertion order.
@@ -366,6 +441,7 @@ def extract_page_records(
         "- If `preferred_schema_fields` is non-empty, reuse those exact column names so records align across pages.\n"
         "- Otherwise choose concise, clear field names that fit the task.\n"
         "- Extract ONLY real facts explicitly visible in the snapshot; ignore cookie notices, navigation menus, and ads.\n"
+        "- If the page has a ranked table or numbered list (for example Rank | Specialty | Average), extract those rows in the exact order shown and copy the exact names and values. Do not skip higher ranks.\n"
         "- If a field is missing from the page, use empty string \"\" — NEVER invent or guess values.\n"
         "- Every record MUST include \"source_url\" set to the provided page_url.\n"
         "- If the task asks to follow links, paginate, or collect across pages and relevant unvisited links exist in discovered_links, include up to 3 relevant URLs in relevant_next_urls.\n"

@@ -4,12 +4,14 @@ AgentX is a full-stack **agentic AI** platform that autonomously plans, browses,
 
 ## What It Does
 
-- **Auth**: Sign in with Google (ID Token flow) or email/password. JWT sessions stored in `localStorage`.
-- **Tasks**: Submit natural-language tasks (e.g., *"Open https://example.com and prepare an Excel report"*). Qwen 2.5 7B decomposes them into ordered subtasks.
-- **Autonomous Execution**: LangGraph agent navigates websites, captures snapshots, extracts structured records, deduplicates data, handles errors with retries and bounded replanning.
+- **Auth**: Sign in with Google (ID Token flow) or email/password. JWT sessions are stored in `localStorage` and expire 60 minutes after sign-in.
+- **Tasks**: Submit natural-language tasks (e.g., *"Open https://example.com and prepare an Excel report"*). Qwen 2.5 7B decomposes them into ordered subtasks. You can stop a running task, re-run it, or delete it.
+- **Autonomous Execution**: LangGraph agent navigates websites, captures snapshots, extracts structured records, deduplicates data, handles errors with retries and bounded replanning. When a task asks for a top/highest-paid list, records are sorted by salary before the answer and Excel report are built.
+- **Live Task Detail**: My Tasks shows a sticky detail panel with live execution and verification telemetry. The panel polls the selected task every 2.5 seconds while the page is visible and refreshes when the tab returns.
+- **Recovery and Status**: A blocked source that is replaced by a working source is marked as recovered. A finished task shows no active subtask and no pending subtasks, and its status (Completed, Partial, or Failed) matches the timeline and verification audit.
 - **Human-in-the-Loop**: Interactive browser actions (click, type, select) and email sends require explicit user approval via a PostgreSQL-backed approval queue (30-minute expiry).
-- **Excel Reports**: Generates formatted `.xlsx` workbooks from browser observations and extracted records, stored privately per user.
-- **Gmail Integration**: OAuth 2.0 connect, encrypted token storage, editable email drafts, explicit approval hash, and Gmail API send (with optional Excel attachment).
+- **Excel Reports**: Generates formatted `.xlsx` workbooks from browser observations and extracted records, stored privately per user. Reports can be deleted from the Reports page and the database.
+- **Gmail Integration**: OAuth 2.0 connect, encrypted token storage, editable email drafts, explicit approval hash, Gmail API send (with optional Excel attachment), and draft deletion.
 - **Documents**: Upload PDF/TXT/DOCX/CSV/XLSX (max 10 MB), extract text & tables, ask questions grounded in document content, export to Excel.
 - **Memory**: Long-term user preferences stored per user and retrieved during task planning.
 - **Conversations**: Persistent chat threads with message history and automatic memory extraction.
@@ -176,20 +178,24 @@ Open `http://localhost:5173` in your browser.
 | `POST /agent/tasks` | POST | Create task + generate LangGraph plan |
 | `GET /agent/tasks` | GET | List user tasks |
 | `GET /agent/tasks/{id}` | GET | Get task with steps |
-| `POST /agent/tasks/{id}/execute` | POST | Execute task via autonomous agent |
-| `GET /agent/tasks/{id}/execution` | GET | Get execution status/telemetry |
+| `POST /agent/tasks/{id}/execute` | POST | Execute or re-run task via autonomous agent |
+| `POST /agent/tasks/{id}/stop` | POST | Stop a running task |
+| `DELETE /agent/tasks/{id}` | DELETE | Delete a task and its steps, reports, and files |
+| `GET /agent/tasks/{id}/execution` | GET | Get execution status/telemetry (live while running) |
 | `GET /agent/approvals` | GET | List pending Human-in-the-Loop approvals |
 | `POST /agent/approvals/{id}/approve` | POST | Approve paused action & resume workflow |
 | `POST /agent/approvals/{id}/reject` | POST | Reject paused action |
 | `POST /agent/tasks/{id}/report/excel` | POST | Generate Excel report for completed task |
 | `GET /agent/reports/{id}/download` | GET | Download Excel report |
+| `DELETE /agent/reports/{id}` | DELETE | Delete a report row and its `.xlsx` file |
 | `POST /agent/gmail/connect` | POST | Initiate Gmail OAuth connect |
 | `GET /agent/gmail/status` | GET | Gmail connection status |
 | `POST /agent/emails/drafts` | POST | Create email draft |
+| `DELETE /agent/emails/{id}` | DELETE | Delete an email draft |
 | `POST /agent/emails/{id}/approve-and-send` | POST | Approve & send via Gmail API |
 | `POST /agent/documents/upload` | POST | Upload document (PDF/TXT/DOCX/CSV/XLSX) |
 | `GET /agent/documents` | GET | List user documents |
-| `POST /agent/search` | GET | DuckDuckGo web search |
+| `POST /agent/search` | POST | DuckDuckGo web search |
 | `GET /agent/system-status` | GET | Auth method + Ollama model status |
 | `POST /agent/conversations` | POST | Create conversation |
 | `POST /agent/conversations/{id}/messages` | POST | Send message + get Qwen reply |
@@ -201,8 +207,8 @@ Open `http://localhost:5173` in your browser.
 1. **Auth**: User signs in via Google ID Token or email/password. Backend verifies, creates/links user in PostgreSQL, issues HS256 JWT.
 2. **Plan**: User submits a task → LangGraph planner (`understand_task` → `generate_plan`) uses Qwen 2.5 7B to decompose into subtasks with browser/excel/approval flags.
 3. **Execute**: LangGraph execution graph runs: DuckDuckGo search (if needed) → Playwright MCP navigation/snapshot → Qwen decides next tool → read-only tools run automatically, interactive tools pause for HITL approval → records extracted and deduplicated → retries and bounded replanning on failure.
-4. **Verify**: Verification node audits evidence, source URLs, duplicates; produces honest `final_answer` (completes/partial/failed).
-5. **Output**: Optional Excel report generated and verified readable; optional email drafts prepared for user approval.
+4. **Verify**: Verification node audits evidence, source URLs, and duplicates; produces an honest `final_answer` (completed/partial/failed). A failed source that is replaced by a working source counts as recovered and does not downgrade a complete result to partial.
+5. **Output**: Optional Excel report generated and verified readable; optional email drafts prepared for user approval. A finished task clears the active subtask and resolves all pending subtasks.
 6. **Resume**: Approved actions resume the paused LangGraph checkpoint from PostgreSQL without repeating completed steps.
 
 ## Security

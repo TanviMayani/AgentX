@@ -101,13 +101,17 @@ export default function ExecutionTimeline({
     }
   }
 
+  const isFinished = ["completed", "partial", "failed", "rejected", "expired", "cancelled"].includes(
+    taskStatus
+  );
+
   if (execution?.replan_history?.length > 0) {
     for (const rp of execution.replan_history) {
       events.push({
         id: `replan-${rp.attempt}`,
         stage: "Adaptive replanning",
         title: `Plan revised (Attempt #${rp.attempt})`,
-        status: "running",
+        status: isFinished ? "completed" : "running",
         detail: rp.reason,
       });
     }
@@ -119,7 +123,11 @@ export default function ExecutionTimeline({
         id: `recovery-${idx}`,
         stage: "Error recovery",
         title: ev.url || "Recovery",
-        status: "pending",
+        status: isFinished
+          ? taskStatus === "failed" || taskStatus === "rejected"
+            ? "failed"
+            : "completed"
+          : "pending",
         detail: `${ev.error} -> ${ev.recovery}`,
       });
     }

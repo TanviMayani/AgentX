@@ -456,7 +456,7 @@ def replan_execution_plan(
             "alternative_urls": [u.strip() for u in parsed.alternative_urls if u.strip()],
             "revised_steps": revised,
         }
-    except (json.JSONDecodeError, ValidationError, Exception) as exc:
+    except Exception as exc:
         logger.warning("Replan output fallback used (%s).", type(exc).__name__)
         return {
             "reason": f"Adjusted remaining steps after failure: {failure_reason}",

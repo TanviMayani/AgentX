@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   conversationsApi,
   extractApiError,
@@ -41,10 +41,23 @@ export default function AssistantPage({
   const [error, setError] = useState("");
   const [plannedTask, setPlannedTask] = useState(null);
   const [execution, setExecution] = useState(null);
+  const deletedConversationIdsRef = useRef(new Set());
 
   useEffect(() => {
-    if (selectedConversationId === null && conversations.length > 0) {
-      setSelectedConversationId(conversations[0].id);
+    // Drop tombstone ids once the server list no longer contains them.
+    if (deletedConversationIdsRef.current.size > 0) {
+      const presentIds = new Set(conversations.map((c) => c.id));
+      for (const id of Array.from(deletedConversationIdsRef.current)) {
+        if (!presentIds.has(id)) {
+          deletedConversationIdsRef.current.delete(id);
+        }
+      }
+    }
+    const available = conversations.filter(
+      (c) => !deletedConversationIdsRef.current.has(c.id)
+    );
+    if (selectedConversationId === null && available.length > 0) {
+      setSelectedConversationId(available[0].id);
     }
   }, [conversations, selectedConversationId]);
 
@@ -102,10 +115,17 @@ export default function AssistantPage({
     if (!conversationId || sendingChat) return;
     setChatError("");
     setChatNotice("");
+    // Hide it locally right away so it is not auto-selected again before refresh.
+    deletedConversationIdsRef.current.add(conversationId);
     try {
       await conversationsApi.remove(conversationId);
       if (selectedConversationId === conversationId) {
-        setSelectedConversationId(null);
+        const remaining = conversations.filter(
+          (c) =>
+            c.id !== conversationId &&
+            !deletedConversationIdsRef.current.has(c.id)
+        );
+        setSelectedConversationId(remaining[0]?.id ?? null);
         setChatMessages([]);
       }
       setChatNotice(`Deleted conversation #${conversationId}.`);
@@ -113,6 +133,7 @@ export default function AssistantPage({
         await onDataChanged();
       }
     } catch (err) {
+      deletedConversationIdsRef.current.delete(conversationId);
       setChatError(extractApiError(err, "Could not delete chat."));
     }
   };
@@ -130,6 +151,8 @@ export default function AssistantPage({
     setSendingChat(true);
     setChatError("");
     setChatNotice("");
+    // Clear the box right away so the typed text does not stay while sending.
+    setChatInput("");
 
     try {
       let targetConversationId = selectedConversationId;
@@ -148,7 +171,6 @@ export default function AssistantPage({
         res.user_message,
         res.assistant_message,
       ]);
-      setChatInput("");
 
       if (res.extracted_memories?.length > 0) {
         setChatNotice(
@@ -160,6 +182,8 @@ export default function AssistantPage({
         await onDataChanged();
       }
     } catch (err) {
+      // Put the text back so the user does not lose it after a failed send.
+      setChatInput((current) => (current ? current : trimmed));
       setChatError(
         extractApiError(
           err,
@@ -275,18 +299,17 @@ export default function AssistantPage({
                 No conversations yet. Start a New Chat or send a message.
               </p>
             ) : (
-              conversations.map((conv) => (
-                <div
-                  key={conv.id}
-                  className={`conversation-item-row ${
-                    selectedConversationId === conv.id
-                      ? "conversation-item-active"
-                      : ""
-                  }`}
-                >
+              conversations
+                .filter((conv) => !deletedConversationIdsRef.current.has(conv.id))
+                .map((conv) => (
                   <button
+                    key={conv.id}
                     type="button"
-                    className="conversation-select-btn"
+                    className={`conversation-item ${
+                      selectedConversationId === conv.id
+                        ? "conversation-item-active"
+                        : ""
+                    }`}
                     onClick={() => {
                       setSelectedConversationId(conv.id);
                       setChatNotice("");
@@ -300,18 +323,7 @@ export default function AssistantPage({
                       {new Date(conv.created_at).toLocaleString()}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    className="conversation-delete-btn"
-                    onClick={() => handleDeleteChat(conv.id)}
-                    disabled={sendingChat}
-                    title={`Delete Chat #${conv.id}`}
-                    aria-label={`Delete Chat #${conv.id}`}
-                  >
-                    <TrashIcon size={14} />
-                  </button>
-                </div>
-              ))
+                ))
             )}
           </div>
         </aside>

@@ -1,4 +1,6 @@
-import { DownloadIcon, RefreshIcon } from "../components/Icons.jsx";
+import { useState } from "react";
+import { reportsApi, extractApiError } from "../api/client.js";
+import { DownloadIcon, RefreshIcon, TrashIcon } from "../components/Icons.jsx";
 
 export default function ReportsPage({
   reports,
@@ -7,6 +9,30 @@ export default function ReportsPage({
   onDownloadReport,
   onSelectTask,
 }) {
+  const [deletingId, setDeletingId] = useState(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const handleDeleteReport = async (report) => {
+    if (deletingId !== null) return;
+    const ok = window.confirm(
+      `Delete report "${report.filename}"? The saved Excel file will be removed permanently.`
+    );
+    if (!ok) return;
+    setDeletingId(report.id);
+    setError("");
+    setNotice("");
+    try {
+      await reportsApi.remove(report.id);
+      setNotice(`Report "${report.filename}" deleted.`);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setError(extractApiError(err, "Could not delete report."));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
     <div className="page-stack">
       <div className="page-header">
@@ -27,6 +53,17 @@ export default function ReportsPage({
         </button>
       </div>
 
+      {error && (
+        <div className="alert alert-error" role="alert">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="alert alert-info" role="status">
+          {notice}
+        </div>
+      )}
+
       <section className="panel">
         {reports.length === 0 ? (
           <p className="empty-text">
@@ -42,6 +79,7 @@ export default function ReportsPage({
                   <th>Dimensions</th>
                   <th>Created</th>
                   <th>Download</th>
+                  <th>Delete</th>
                 </tr>
               </thead>
               <tbody>
@@ -72,6 +110,19 @@ export default function ReportsPage({
                       >
                         <DownloadIcon size={15} />
                         <span>Download</span>
+                      </button>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="reject-button icon-button"
+                        disabled={deletingId !== null}
+                        title={`Delete ${report.filename}`}
+                        aria-label={`Delete ${report.filename}`}
+                        onClick={() => handleDeleteReport(report)}
+                      >
+                        <TrashIcon size={14} />
+                        <span>{deletingId === report.id ? "Deleting..." : "Delete"}</span>
                       </button>
                     </td>
                   </tr>

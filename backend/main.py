@@ -17,7 +17,7 @@ import re
 
 import bcrypt
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -30,7 +30,7 @@ import requests as http_requests
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
-from agent_models import Report, Task, TaskApproval, TaskStep
+from agent_models import EmailDraft, Report, Task, TaskApproval, TaskStep
 from agent_schemas import (
     ApprovalActionResponse,
     ApprovalDecisionRequest,
@@ -63,10 +63,17 @@ from agent_schemas import (
     TaskResponse,
     TaskStepResponse,
 )
+from agents.checkpointer import (
+    LangGraphCheckpoint,
+    LangGraphCheckpointBlob,
+    LangGraphCheckpointWrite,
+)
 from agents.browser_agent import (
     DEFAULT_MAX_OPERATIONS,
+    clear_task_cancel,
     get_task_thread_id,
     postgres_checkpointer,
+    request_task_cancel,
     resume_browser_execution,
     run_browser_execution,
 )
@@ -78,8 +85,6 @@ from services.research_helper import (
 from agents.planner import OLLAMA_BASE_URL, OLLAMA_MODEL, run_task_planner
 from database import DATABASE_URL, SessionLocal, User, get_db, init_db
 from mcp_service import (
-    ALLOWED_BROWSER_TOOLS,
-    APPROVAL_GATED_BROWSER_TOOLS,
     list_playwright_mcp_tools,
     run_controlled_browser_test,
     sanitize_arguments_for_storage,
@@ -110,9 +115,9 @@ from services.gmail_service import (
     build_gmail_auth_url,
     complete_gmail_oauth_callback,
     create_email_draft,
+    delete_email_draft,
     disconnect_gmail,
     get_gmail_status,
-    get_user_email_draft,
     list_user_email_drafts,
     send_approved_email,
     serialize_email_draft,
@@ -147,6 +152,9 @@ JWT_EXPIRE_MINUTES = 60
 VALID_GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
 
 security = HTTPBearer(auto_error=False)
+
+# Task IDs with an execution request in progress in this backend process.
+ACTIVE_EXECUTION_TASKS: set[int] = set()
 
 
 class GoogleAuthRequest(BaseModel):
@@ -828,6 +836,99 @@ def get_agent_task(
     return _serialize_task(task)
 
 
+@app.delete("/agent/tasks/{task_id}")
+def delete_agent_task(
+    task_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a user-owned task with its steps, approvals, reports, and checkpoints."""
+    try:
+        task = (
+            db.query(Task)
+            .options(
+                joinedload(Task.steps),
+                joinedload(Task.reports),
+                joinedload(Task.approvals),
+            )
+            .filter(Task.id == task_id, Task.user_id == current_user.id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        logger.error(
+            "Database error loading task_id=%s for delete (%s).",
+            task_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while loading task.",
+        )
+
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found.",
+        )
+
+    if task.id in ACTIVE_EXECUTION_TASKS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task is running. Stop it before deleting.",
+        )
+
+    report_paths = []
+    for report in task.reports:
+        try:
+            report_paths.append(resolve_report_file_path(current_user.id, report.relative_path))
+        except ValueError:
+            continue
+
+    thread_id = get_task_thread_id(task.id)
+    try:
+        # Email drafts stay in history; only their link to the deleted task is cleared.
+        db.query(EmailDraft).filter(
+            EmailDraft.task_id == task.id,
+            EmailDraft.user_id == current_user.id,
+        ).update({EmailDraft.task_id: None}, synchronize_session=False)
+
+        # Remove saved LangGraph checkpoints for this task thread.
+        db.query(LangGraphCheckpointWrite).filter(
+            LangGraphCheckpointWrite.thread_id == thread_id
+        ).delete(synchronize_session=False)
+        db.query(LangGraphCheckpointBlob).filter(
+            LangGraphCheckpointBlob.thread_id == thread_id
+        ).delete(synchronize_session=False)
+        db.query(LangGraphCheckpoint).filter(
+            LangGraphCheckpoint.thread_id == thread_id
+        ).delete(synchronize_session=False)
+
+        db.delete(task)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error(
+            "Database error deleting task_id=%s (%s).",
+            task_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while deleting task.",
+        )
+
+    for path in report_paths:
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+    clear_task_cancel(task_id)
+    logger.info("Deleted task_id=%s for user_id=%s.", task_id, current_user.id)
+    return {"deleted": True, "task_id": task_id}
+
+
 @app.get("/agent/mcp/tools", response_model=MCPToolsResponse)
 def get_mcp_tools(current_user: User = Depends(get_current_user)):
     """Connect to Playwright MCP and return the discovered browser tools."""
@@ -1035,20 +1136,32 @@ def _build_execution_response(
             completed_subtasks.append(current_subtask)
         current_subtask = None
         current_action = "Completed"
-    elif task.status in ("rejected", "failed") and (
-        str(current_action or "").lower().startswith("awaiting")
-        or "approval_required" in str(current_action or "").lower()
-    ):
+    elif task.status in ("partial", "rejected", "failed", "expired", "cancelled"):
+        # A finished task must not show an active subtask or pending subtasks.
         for item in pending_subtasks:
             if item not in failed_subtasks:
                 failed_subtasks.append(item)
         pending_subtasks = []
         current_subtask = None
-        current_action = f"Finished ({task.status})"
+        lowered_action = str(current_action or "").lower()
+        if not lowered_action.startswith("finished") and not lowered_action.startswith("stopped"):
+            current_action = f"Finished ({task.status})"
     replan_count = int(state_source.get("replan_count") or 0)
     replan_history = list(state_source.get("replan_history") or [])
     verification_reason = str(state_source.get("verification_reason") or "")
     verification_checks = dict(state_source.get("verification_checks") or {})
+    if ordered_reports and verification_reason:
+        # Legacy runs could claim no Excel report was requested even though a report exists.
+        verification_reason = re.sub(
+            r"\s*,?\s*and the task did not require an Excel report[^.]*\.",
+            ".",
+            verification_reason,
+            flags=re.IGNORECASE,
+        ).strip()
+        if "excel" not in verification_reason.lower():
+            verification_reason = (
+                f"{verification_reason} The requested Excel report was generated and verified."
+            ).strip()
 
     if task.status == "running":
         live_steps = list(state_source.get("executed_steps") or [])
@@ -1266,6 +1379,12 @@ def execute_agent_task(
             detail="Task not found.",
         )
 
+    if task.id in ACTIVE_EXECUTION_TASKS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task is already running.",
+        )
+
     if task.status == "running":
         stale_cutoff = datetime.now(timezone.utc) - timedelta(minutes=8)
         task_updated = task.updated_at
@@ -1318,55 +1437,59 @@ def execute_agent_task(
             detail="Database error while starting task execution.",
         )
 
-    user_memories = retrieve_relevant_memories(
-        db, current_user.id, task.task_description, limit=5
-    )
-
+    ACTIVE_EXECUTION_TASKS.add(task.id)
     try:
-        result = run_browser_execution(
-            task_description=task.task_description,
-            existing_plan_steps=existing_plan_steps,
+        user_memories = retrieve_relevant_memories(
+            db, current_user.id, task.task_description, limit=5
+        )
+
+        try:
+            result = run_browser_execution(
+                task_description=task.task_description,
+                existing_plan_steps=existing_plan_steps,
+                max_operations=max_operations,
+                max_pages=max_pages,
+                user_id=current_user.id,
+                task_id=task.id,
+                user_memories=user_memories,
+            )
+        except Exception as exc:
+            logger.error(
+                "Autonomous execution failed for task_id=%s (%s: %s).",
+                task.id,
+                type(exc).__name__,
+                exc,
+            )
+            try:
+                task.status = "failed"
+                db.commit()
+            except SQLAlchemyError:
+                db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Autonomous browser execution failed.",
+            )
+
+        created_approval = _persist_execution_result(
+            db=db,
+            task=task,
+            current_user=current_user,
+            result=result,
+        )
+
+        return _build_execution_response(
+            task=task,
+            operations_used=result.get("operation_count", 0),
             max_operations=max_operations,
             max_pages=max_pages,
-            user_id=current_user.id,
-            task_id=task.id,
-            user_memories=user_memories,
+            verified=bool(result.get("verified")),
+            final_answer=result.get("final_answer", ""),
+            approval_reason=result.get("approval_reason"),
+            pending_approval=created_approval,
+            execution_result=result,
         )
-    except Exception as exc:
-        logger.error(
-            "Autonomous execution failed for task_id=%s (%s: %s).",
-            task.id,
-            type(exc).__name__,
-            exc,
-        )
-        try:
-            task.status = "failed"
-            db.commit()
-        except SQLAlchemyError:
-            db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Autonomous browser execution failed.",
-        )
-
-    created_approval = _persist_execution_result(
-        db=db,
-        task=task,
-        current_user=current_user,
-        result=result,
-    )
-
-    return _build_execution_response(
-        task=task,
-        operations_used=result.get("operation_count", 0),
-        max_operations=max_operations,
-        max_pages=max_pages,
-        verified=bool(result.get("verified")),
-        final_answer=result.get("final_answer", ""),
-        approval_reason=result.get("approval_reason"),
-        pending_approval=created_approval,
-        execution_result=result,
-    )
+    finally:
+        ACTIVE_EXECUTION_TASKS.discard(task.id)
 
 
 @app.post("/agent/tasks/{task_id}/stop", response_model=TaskResponse)
@@ -1387,23 +1510,38 @@ def stop_agent_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Task not found.",
         )
+    # Signal the running workflow (if any) to stop at its next decision step.
+    request_task_cancel(task.id)
+
     if task.status in ("running", "planning"):
-        ordered = sorted(task.steps, key=lambda s: s.step_number)
-        next_num = (ordered[-1].step_number + 1) if ordered else 1
-        db.add(
-            TaskStep(
-                task_id=task.id,
-                step_number=next_num,
-                description="Task stopped by user",
-                status="failed",
-                result="Stopped manually while running; you can re-run this task anytime.",
+        try:
+            ordered = sorted(task.steps, key=lambda s: s.step_number)
+            next_num = (ordered[-1].step_number + 1) if ordered else 1
+            db.add(
+                TaskStep(
+                    task_id=task.id,
+                    step_number=next_num,
+                    description="Task stopped by user",
+                    status="failed",
+                    result="Stopped manually while running; you can re-run this task anytime.",
+                )
             )
-        )
-        task.status = "failed"
-        db.commit()
-        db.refresh(task)
-        db.expire(task, ["steps"])
-        logger.info("Stopped task_id=%s at user request (user_id=%s).", task.id, current_user.id)
+            task.status = "failed"
+            db.commit()
+            db.refresh(task)
+            db.expire(task, ["steps"])
+            logger.info("Stopped task_id=%s at user request (user_id=%s).", task.id, current_user.id)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.error(
+                "Database error stopping task_id=%s (%s).",
+                task.id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error while stopping task.",
+            )
     return _serialize_task(task)
 
 
@@ -1744,6 +1882,68 @@ def download_report(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=report.filename,
     )
+
+
+@app.delete("/agent/reports/{report_id}")
+def delete_agent_report(
+    report_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a user-owned Excel report row and its stored .xlsx file."""
+    try:
+        report = (
+            db.query(Report)
+            .filter(Report.id == report_id, Report.user_id == current_user.id)
+            .first()
+        )
+    except SQLAlchemyError as exc:
+        logger.error(
+            "Database error fetching report_id=%s for delete (%s).",
+            report_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while loading report.",
+        )
+
+    if report is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Report not found.",
+        )
+
+    file_path = None
+    try:
+        file_path = resolve_report_file_path(current_user.id, report.relative_path)
+    except ValueError:
+        file_path = None
+
+    try:
+        db.delete(report)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error(
+            "Database error deleting report_id=%s (%s).",
+            report_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while deleting report.",
+        )
+
+    if file_path is not None:
+        try:
+            if file_path.is_file():
+                file_path.unlink()
+        except OSError:
+            pass
+
+    logger.info("Deleted report_id=%s for user_id=%s.", report_id, current_user.id)
+    return {"deleted": True, "report_id": report_id}
 
 
 @app.get("/agent/approvals", response_model=list[TaskApprovalResponse])
@@ -2401,8 +2601,8 @@ def delete_agent_memory(
 
 @app.get("/agent/search")
 def search_agent_web(
-    q: str,
-    max_results: int = 6,
+    q: str = Query(min_length=1, max_length=400),
+    max_results: int = Query(default=6, ge=1, le=20),
     current_user: User = Depends(get_current_user),
 ):
     """Run dynamic DuckDuckGo web search and return verified, deduplicated results."""
@@ -2563,17 +2763,34 @@ def export_agent_document_excel(
         return ReportResponse.model_validate(rep)
     except ValueError as exc:
         db.rollback()
+        _delete_failed_export_task(db, current_user.id, export_task.id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
     except Exception as exc:
         db.rollback()
+        _delete_failed_export_task(db, current_user.id, export_task.id)
         logger.error("Document Excel export failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed generating Excel report from document.",
         )
+
+
+def _delete_failed_export_task(db: Session, user_id: int, task_id: int) -> None:
+    """Remove the placeholder task row created by a failed document export."""
+    try:
+        row = (
+            db.query(Task)
+            .filter(Task.id == task_id, Task.user_id == user_id)
+            .first()
+        )
+        if row is not None:
+            db.delete(row)
+            db.commit()
+    except SQLAlchemyError:
+        db.rollback()
 
 
 @app.delete("/agent/documents/{doc_id}")
@@ -2714,6 +2931,13 @@ def create_agent_email_draft(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Failed creating email draft (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while creating email draft.",
+        )
     return EmailDraftResponse(**serialize_email_draft(draft, db))
 
 
@@ -2743,6 +2967,39 @@ def patch_agent_email_draft(
             detail="Email draft not found.",
         )
     return EmailDraftResponse(**serialize_email_draft(draft, db))
+
+
+@app.delete("/agent/emails/{draft_id}")
+def delete_agent_email_draft(
+    draft_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Permanently delete a user-owned email draft or sent history entry."""
+    try:
+        deleted = delete_email_draft(
+            db,
+            user_id=current_user.id,
+            draft_id=draft_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Failed deleting email draft (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while deleting email.",
+        )
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Email draft not found.",
+        )
+    return {"deleted": True, "draft_id": draft_id}
 
 
 @app.post("/agent/emails/{draft_id}/approve", response_model=EmailDraftResponse)

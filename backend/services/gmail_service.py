@@ -36,7 +36,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 import requests as http_requests
 from sqlalchemy.orm import Session
 
@@ -832,6 +832,32 @@ def discard_email_draft(db: Session, *, user_id: int, draft_id: int) -> EmailDra
     return draft
 
 
+def delete_email_draft(db: Session, *, user_id: int, draft_id: int) -> bool:
+    """Delete a user-owned email draft/history row permanently.
+
+    Pending drafts are first discarded so the parent task status stays in sync.
+    Emails that are currently sending cannot be deleted.
+    """
+    draft = get_user_email_draft(db, user_id, draft_id)
+    if draft is None:
+        return False
+    if draft.status == "sending":
+        raise ValueError("This email is currently sending and cannot be deleted.")
+
+    if draft.status in ("draft", "approved"):
+        draft.status = "discarded"
+        draft.approval_hash = None
+        draft.approved_at = None
+        db.commit()
+        _sync_task_status_for_draft(db, draft, "discarded")
+        db.refresh(draft)
+
+    db.delete(draft)
+    db.commit()
+    logger.info("Deleted email draft_id=%s for user_id=%s.", draft_id, user_id)
+    return True
+
+
 def send_approved_email(
     db: Session,
     *,
@@ -894,35 +920,35 @@ def send_approved_email(
     draft.status = "sending"
     db.commit()
 
-    mime_msg = EmailMessage()
-    mime_msg["From"] = conn.gmail_email
-    mime_msg["To"] = valid_to
-    if valid_cc:
-        mime_msg["Cc"] = valid_cc
-    if valid_bcc:
-        mime_msg["Bcc"] = valid_bcc
-    mime_msg["Subject"] = draft.subject
-    mime_msg.set_content(draft.body)
-
-    attachment = _get_task_attachment(db, draft)
-    if attachment is not None:
-        attachment_name, attachment_path = attachment
-        mime_msg.add_attachment(
-            attachment_path.read_bytes(),
-            maintype="application",
-            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=attachment_name,
-        )
-        logger.info(
-            "Attached Excel report '%s' to outgoing draft_id=%s (user_id=%s).",
-            attachment_name,
-            draft.id,
-            user.id,
-        )
-
-    raw_b64 = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode("utf-8")
-
     try:
+        mime_msg = EmailMessage()
+        mime_msg["From"] = conn.gmail_email
+        mime_msg["To"] = valid_to
+        if valid_cc:
+            mime_msg["Cc"] = valid_cc
+        if valid_bcc:
+            mime_msg["Bcc"] = valid_bcc
+        mime_msg["Subject"] = draft.subject
+        mime_msg.set_content(draft.body)
+
+        attachment = _get_task_attachment(db, draft)
+        if attachment is not None:
+            attachment_name, attachment_path = attachment
+            mime_msg.add_attachment(
+                attachment_path.read_bytes(),
+                maintype="application",
+                subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filename=attachment_name,
+            )
+            logger.info(
+                "Attached Excel report '%s' to outgoing draft_id=%s (user_id=%s).",
+                attachment_name,
+                draft.id,
+                user.id,
+            )
+
+        raw_b64 = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode("utf-8")
+
         service = (
             gmail_service_factory(creds)
             if gmail_service_factory is not None
@@ -1115,7 +1141,7 @@ def recommend_and_generate_email_drafts(
             json.loads(_strip_code_fences(raw))
         )
         parsed_drafts = parsed.drafts[:3]
-    except (json.JSONDecodeError, ValidationError, Exception) as exc:
+    except Exception as exc:
         logger.warning("Email draft LLM fallback used (%s).", type(exc).__name__)
 
     if not parsed_drafts:

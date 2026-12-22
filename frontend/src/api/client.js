@@ -81,6 +81,7 @@ export const tasksApi = {
   getExecution: async (taskId) =>
     (await api.get(`/agent/tasks/${taskId}/execution`)).data,
   stop: async (taskId) => (await api.post(`/agent/tasks/${taskId}/stop`)).data,
+  remove: async (taskId) => (await api.delete(`/agent/tasks/${taskId}`)).data,
 };
 
 export const approvalsApi = {
@@ -123,6 +124,7 @@ export const reportsApi = {
     link.remove();
     window.URL.revokeObjectURL(blobUrl);
   },
+  remove: async (reportId) => (await api.delete(`/agent/reports/${reportId}`)).data,
 };
 
 export const systemApi = {
@@ -222,4 +224,5 @@ export const emailsApi = {
         payload ?? undefined
       )
     ).data,
+  remove: async (draftId) => (await api.delete(`/agent/emails/${draftId}`)).data,
 };

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { emailsApi, extractApiError, gmailApi } from "../api/client.js";
 import StatusPill from "../components/StatusPill.jsx";
+import { TrashIcon } from "../components/Icons.jsx";
 
 const STATUS_FILTERS = [
   { id: "all", label: "All" },
@@ -217,6 +218,27 @@ export default function EmailPage({
     }
   };
 
+  const handleDelete = async () => {
+    if (!selectedDraft || busy) return;
+    const ok = window.confirm(
+      `Delete email #${selectedDraft.id}? This removes it from your history permanently.`
+    );
+    if (!ok) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await emailsApi.remove(selectedDraft.id);
+      setSelectedId(null);
+      setNotice("Email deleted.");
+      if (onDataChanged) await onDataChanged();
+    } catch (err) {
+      setError(extractApiError(err, "Could not delete email."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDiscard = async () => {
     if (!selectedDraft) return;
     setBusy(true);
@@ -386,7 +408,19 @@ export default function EmailPage({
                     ? `· ${selectedDraft.company_name}`
                     : ""}
                 </h2>
-                <StatusPill status={selectedDraft.status} />
+                <div className="action-row">
+                  <StatusPill status={selectedDraft.status} />
+                  <button
+                    type="button"
+                    className="reject-button icon-button"
+                    onClick={handleDelete}
+                    disabled={busy || selectedDraft.status === "sending"}
+                    title="Delete this email"
+                  >
+                    <TrashIcon size={14} />
+                    <span>Delete</span>
+                  </button>
+                </div>
               </div>
 
               {selectedDraft.selection_reason && (

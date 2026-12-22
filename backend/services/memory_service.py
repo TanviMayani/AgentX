@@ -17,7 +17,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from agent_models import Memory
@@ -319,7 +319,6 @@ def extract_and_store_memories(
     Use local Ollama (`qwen2.5:7b`) to extract durable, non-secret user preferences
     or facts from a conversation turn, handling duplicates and conflicts safely.
     """
-    text_to_scan = f"{user_message}\n{assistant_message}".strip()
     if len(user_message.strip()) < 10:
         return []
 
@@ -385,7 +384,7 @@ def extract_and_store_memories(
         parsed = MemoryExtractionOutput.model_validate(
             json.loads(_strip_code_fences(raw_text))
         )
-    except (json.JSONDecodeError, ValidationError, Exception) as exc:
+    except Exception as exc:
         logger.warning("Memory extraction skipped (%s).", type(exc).__name__)
         return []
 
