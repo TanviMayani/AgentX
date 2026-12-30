@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from agent_models import ChatMessage, Conversation
 from agents.planner import ensure_ollama_config
+from services.credential_service import extract_and_redact_task_credentials
 from services.memory_service import (
     extract_and_store_memories,
     retrieve_relevant_memories,
@@ -115,6 +116,7 @@ def send_message_and_generate_reply(
     cleaned_content = (content or "").strip()
     if not cleaned_content:
         raise ValueError("Message content cannot be empty.")
+    _, cleaned_content = extract_and_redact_task_credentials(cleaned_content)
     if len(cleaned_content) > MAX_MESSAGE_CHARS:
         cleaned_content = cleaned_content[:MAX_MESSAGE_CHARS]
 
@@ -137,6 +139,7 @@ def send_message_and_generate_reply(
         model=model_name,
         base_url=base_url,
         temperature=0.3,
+        num_predict=512,
     )
 
     now_str = datetime.now().strftime("%A, %B %d, %Y (%I:%M %p)")

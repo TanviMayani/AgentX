@@ -340,6 +340,7 @@ def extract_and_store_memories(
         base_url=base_url,
         temperature=0.1,
         format="json",
+        num_predict=300,
     )
 
     system_prompt = (

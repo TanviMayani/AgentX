@@ -234,9 +234,14 @@ def generate_excel_report(
 
     col_widths = [len(h) for h in headers]
 
+    bold_total_font = Font(name="Calibri", size=10, bold=True, color="111827")
     for row_offset, row_values in enumerate(rows):
         excel_row = 4 + row_offset
         row_fill = even_fill if row_offset % 2 == 1 else odd_fill
+        is_total_row = any(
+            str(val).strip().lower() in ("total", "grand total", "grand-total")
+            for val in row_values
+        )
 
         for col_idx, raw_val in enumerate(row_values, start=1):
             sanitized_val, force_text = sanitize_cell_value(raw_val)
@@ -244,7 +249,7 @@ def generate_excel_report(
             cell.value = sanitized_val
             if force_text:
                 cell.data_type = "s"
-            cell.font = data_font
+            cell.font = bold_total_font if is_total_row else data_font
             cell.fill = row_fill
             cell.alignment = data_alignment
             cell.border = cell_border

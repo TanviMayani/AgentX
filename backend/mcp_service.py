@@ -8,9 +8,12 @@ read-only browser verification against `https://example.com`.
 
 import asyncio
 from dataclasses import dataclass
+import ipaddress
 import logging
 import os
+import re
 import shutil
+import socket
 import sys
 from typing import Any
 from urllib.parse import urlparse
@@ -18,13 +21,32 @@ from urllib.parse import urlparse
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from browser_profile import (
+    cleanup_materialized_storage_state,
+    materialize_storage_state,
+)
+
 logger = logging.getLogger("google-login-api.mcp")
 
 PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp"
 CONTROLLED_TEST_URL = "https://example.com"
 MCP_CONNECT_TIMEOUT_SECONDS = 30
+_MCP_CALL_COUNTER = {"calls": 0}
+
+
+def _count_mcp_call() -> None:
+    _MCP_CALL_COUNTER["calls"] += 1
+
+
+def get_mcp_call_count() -> int:
+    """Return the number of MCP browser tool calls made since the last reset."""
+    return int(_MCP_CALL_COUNTER["calls"])
+
+
+def reset_mcp_call_count() -> None:
+    _MCP_CALL_COUNTER["calls"] = 0
 MCP_TOOL_TIMEOUT_SECONDS = 60
-MAX_PAGE_CONTENT_CHARS = 7000
+MAX_PAGE_CONTENT_CHARS = 40000
 ALLOWED_BROWSER_TOOLS: tuple[str, ...] = (
     "browser_navigate",
     "browser_snapshot",
@@ -48,11 +70,18 @@ SENSITIVE_ARG_KEYS: tuple[str, ...] = (
     "jwt",
     "otp",
     "pin",
+    "password",
+    "passwd",
+    "passcode",
+    "username",
     "authorization",
     "api_key",
     "cookie",
 )
-
+SENSITIVE_FIELD_RE = re.compile(
+    r"\b(password|passwd|passcode|username|user\s*name|user\s*id|login\s*id|secret|token|jwt|otp|pin|authorization|api[_-]?key|cookie)\b",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class MCPServerConfig:
@@ -61,19 +90,47 @@ class MCPServerConfig:
     command: str
     args: tuple[str, ...]
     server_name: str = PLAYWRIGHT_MCP_PACKAGE
+    storage_state_temp: str | None = None
 
 
 def get_playwright_mcp_config() -> MCPServerConfig:
-    """Build the Playwright MCP server configuration without hardcoded paths."""
+    """Build the Playwright MCP server configuration without hardcoded paths.
+
+    Uses a locally installed @playwright/mcp binary when present, so each task
+    does not pay the npx package check cost.
+    """
+    args: list[str] = ["--headless", "--isolated"]
+    storage_temp: str | None = None
+    storage_path, is_temp = materialize_storage_state()
+    if storage_path:
+        args.extend(["--storage-state", storage_path])
+        if is_temp:
+            storage_temp = storage_path
+        logger.info("Saved browser login state will be loaded for Playwright MCP.")
+
+    backend_dir = os.path.dirname(os.path.abspath(__file__))
+    local_candidates = [
+        os.path.join(backend_dir, "node_modules", ".bin", "playwright-mcp.cmd"),
+        os.path.join(backend_dir, "node_modules", ".bin", "playwright-mcp"),
+    ]
+    local_bin = next((p for p in local_candidates if os.path.isfile(p)), None)
+    if local_bin:
+        return MCPServerConfig(
+            command=local_bin,
+            args=tuple(args),
+            storage_state_temp=storage_temp,
+        )
+
     npx_executable = shutil.which("npx.cmd") or shutil.which("npx")
     if not npx_executable:
+        cleanup_materialized_storage_state(storage_temp, True)
         raise FileNotFoundError(
             "Node.js `npx` executable was not found on PATH. Install Node.js before using Playwright MCP."
         )
-
     return MCPServerConfig(
         command=npx_executable,
-        args=("--yes", PLAYWRIGHT_MCP_PACKAGE, "--headless", "--isolated"),
+        args=tuple(["--yes", PLAYWRIGHT_MCP_PACKAGE, *args]),
+        storage_state_temp=storage_temp,
     )
 
 
@@ -342,14 +399,49 @@ def run_async_with_mcp_loop(coro_factory) -> Any:
     return _run_coro_with_proactor_loop(coro_factory)
 
 
+def _is_blocked_address(ip_text: str) -> bool:
+    """Return True when an IP address is local, private, or otherwise unsafe."""
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def validate_safe_url(raw_url: str) -> str:
-    """Allow only http/https URLs for browser navigation."""
+    """Allow only public http/https URLs for browser navigation."""
     url = (raw_url or "").strip()
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError(
             "Only valid http:// or https:// URLs are allowed for browser navigation."
         )
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL has no valid host name.")
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        raise ValueError("Local and internal host names are not allowed for browser navigation.")
+    if _is_blocked_address(host):
+        raise ValueError("Private or local IP addresses are not allowed for browser navigation.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror:
+        infos = []
+    for info in infos:
+        addr = info[4][0]
+        if isinstance(addr, str) and _is_blocked_address(addr):
+            raise ValueError(
+                "URL resolves to a private or local address and is not allowed."
+            )
     return url
 
 
@@ -404,14 +496,21 @@ def validate_allowed_tool_call(
                 f"Key '{key_val}' is not permitted automatically; only scroll/navigation keys are allowed."
             )
     elif tool_name == "browser_type":
-        element_desc = str(cleaned_args.get("element", "")).lower()
-        ref_desc = str(cleaned_args.get("ref", "")).lower()
+        element_desc = str(
+            cleaned_args.get("element")
+            or cleaned_args.get("target")
+            or cleaned_args.get("ref")
+            or ""
+        )
         text_val = str(cleaned_args.get("text", "")).lower()
-        for sensitive in SENSITIVE_ARG_KEYS:
-            if sensitive in element_desc or sensitive in ref_desc or f"{sensitive}=" in text_val:
-                raise PermissionError(
-                    "Typing credentials, passwords, or sensitive tokens into browser fields is strictly blocked."
-                )
+        is_sensitive_field = bool(
+            SENSITIVE_FIELD_RE.search(element_desc)
+            or any(f"{sensitive}=" in text_val for sensitive in SENSITIVE_ARG_KEYS)
+        )
+        if is_sensitive_field and not allow_approval_gated:
+            raise PermissionError(
+                "Typing credentials, passwords, or sensitive tokens requires explicit human approval."
+            )
 
     return cleaned_args
 
@@ -420,10 +519,16 @@ def sanitize_arguments_for_storage(arguments: dict[str, Any] | None) -> dict[str
     """Redact any secret-like fields before storing action arguments in PostgreSQL."""
     if not isinstance(arguments, dict):
         return {}
+    sensitive_context = any(
+        SENSITIVE_FIELD_RE.search(str(arguments.get(key, "")))
+        for key in ("element", "elementDescription", "target", "ref")
+    )
     sanitized: dict[str, Any] = {}
     for key, value in arguments.items():
         lowered = str(key).lower()
         if any(sensitive in lowered for sensitive in SENSITIVE_ARG_KEYS):
+            sanitized[key] = "[REDACTED]"
+        elif key == "text" and sensitive_context:
             sanitized[key] = "[REDACTED]"
         else:
             sanitized[key] = value
@@ -444,6 +549,7 @@ class PlaywrightMCPSession:
         self.session: ClientSession | None = None
         self.discovered_tools: dict[str, dict[str, Any]] = {}
         self.has_navigated: bool = False
+        self._storage_temp = self.config.storage_state_temp
 
     async def __aenter__(self) -> "PlaywrightMCPSession":
         server_params = _build_stdio_params(self.config)
@@ -493,6 +599,8 @@ class PlaywrightMCPSession:
             finally:
                 if self._devnull is not None:
                     self._devnull.close()
+                cleanup_materialized_storage_state(self._storage_temp, True)
+                self._storage_temp = None
                 logger.info("MCP connection closed and server process cleaned up.")
 
     def get_allowed_tool_names(self) -> list[str]:
@@ -541,6 +649,30 @@ class PlaywrightMCPSession:
             allow_approval_gated=True,
         )
 
+    async def call_internal_evaluate(self, function_source: str) -> dict[str, Any]:
+        """Run fixed internal JS in the page (never exposed to LLM tool decisions)."""
+        if self.session is None:
+            raise RuntimeError("MCP session is not initialized.")
+        if "browser_evaluate" not in self.discovered_tools:
+            return {"success": False, "content": "browser_evaluate not available."}
+        try:
+            _count_mcp_call()
+            result = await asyncio.wait_for(
+                self.session.call_tool(
+                    "browser_evaluate",
+                    arguments={"function": function_source},
+                ),
+                timeout=MCP_TOOL_TIMEOUT_SECONDS,
+            )
+            content = _extract_text_content(result)
+            return {
+                "success": not bool(getattr(result, "is_error", False)),
+                "content": content,
+            }
+        except Exception as exc:
+            logger.warning("Internal page evaluate failed (%s).", type(exc).__name__)
+            return {"success": False, "content": str(exc)}
+
     async def _execute_validated_tool(
         self,
         tool_name: str,
@@ -559,6 +691,7 @@ class PlaywrightMCPSession:
             allow_approval_gated=allow_approval_gated,
         )
         logger.info("MCP tool called: %s", tool_name)
+        _count_mcp_call()
 
         result = await asyncio.wait_for(
             self.session.call_tool(tool_name, arguments=cleaned_args),

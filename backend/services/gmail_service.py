@@ -44,6 +44,7 @@ from agent_models import EmailDraft, GmailConnection, GmailOAuthState, Report, T
 from database import User
 from agents.planner import ensure_ollama_config
 from services.excel_service import resolve_report_file_path
+from services.research_helper import record_missing_lines
 from services.search_service import extract_verified_emails_from_text
 
 load_dotenv()
@@ -1040,6 +1041,31 @@ def approve_and_send_email_draft(
     )
 
 
+_PLACEHOLDER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\[\s*your\s*(?:full\s*)?name\s*\]", re.IGNORECASE), "__SENDER__"),
+    (re.compile(r"\[\s*(?:recipient'?s?|recipient|hir\w*\s*manager'?s?|manager'?s?|sir/madam'?s?)?\s*name\s*\]", re.IGNORECASE), "Sir/Madam"),
+    (re.compile(r"\[\s*(?:current\s+|today'?s\s+)?date\s*\]", re.IGNORECASE), "__DATE__"),
+    (re.compile(r"\[\s*(?:your\s+)?(?:position|designation|title|phone|contact|email|address|signature)\s*\]", re.IGNORECASE), ""),
+    (re.compile(r"\[\s*(?:company|organization|organisation|college|university|institution)(?:'?s?)?(?:\s*name)?\s*\]", re.IGNORECASE), ""),
+]
+
+
+def _clean_email_placeholders(text: str, sender_name: str) -> str:
+    """Remove prompt-style placeholders (e.g. [Recipient's Name]) from LLM email text."""
+    if not text:
+        return text
+    today = datetime.now().strftime("%B %d, %Y")
+    cleaned = str(text)
+    for pattern, replacement in _PLACEHOLDER_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = cleaned.replace("__SENDER__", sender_name or "AgentX User").replace("__DATE__", today)
+    # Tidy spacing left behind by removed placeholders (e.g. "Dear ," -> "Dear Sir/Madam,").
+    cleaned = re.sub(r"[ \t]+,", ",", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"Dear\s*,", "Dear Sir/Madam,", cleaned)
+    return cleaned
+
+
 def recommend_and_generate_email_drafts(
     db: Session,
     *,
@@ -1051,6 +1077,7 @@ def recommend_and_generate_email_drafts(
     user_memories: list[dict[str, Any]] | None = None,
     sender_name: str = "AgentX User",
     attachment_filename: str | None = None,
+    report_title: str | None = None,
 ) -> list[EmailDraft]:
     """
     Use Qwen 2.5 7B to recommend recipients from VERIFIED emails observed in page
@@ -1080,15 +1107,29 @@ def recommend_and_generate_email_drafts(
         base_url=base_url,
         temperature=0.2,
         format="json",
+        num_predict=512,
     )
 
     is_research_email = bool(extracted_records or observed_chunks)
     if is_research_email:
-        report_instruction = (
-            f"- An Excel report ('{attachment_filename}') is ready to be attached automatically — summarize the key findings cleanly in the email body and mention the attached Excel report.\n"
-            if attachment_filename
-            else "- Summarize the key findings clearly in the email body when sharing research results.\n"
-        )
+        if attachment_filename:
+            report_label = f"'{report_title}'" if report_title else f"'{attachment_filename}'"
+            report_instruction = (
+                f"- An Excel report {report_label} (file '{attachment_filename}') is attached automatically.\n"
+                "- The subject and body MUST describe ONLY this report and the data in `extracted_records` "
+                "(its title, column names and values).\n"
+                "- NEVER mention anything that is not in `extracted_records` or `report_title` "
+                "(for example assignments, deadlines, fees, links, events, or other pages).\n"
+                "- Describe the report using the actual column names and values in `extracted_records`. "
+                "If those columns are not about assignments or deadlines, do not write about them.\n"
+                "- Say clearly that the Excel report is attached. Keep the body short (4-8 lines).\n"
+            )
+        else:
+            report_instruction = (
+                "- No file is attached. Summarize ONLY the key findings present in `extracted_records`; "
+                "never add topics that are not there.\n"
+                "- Do NOT mention an attached file when nothing is attached.\n"
+            )
         system_prompt = (
             "You are AgentX's Email & Outreach Drafter.\n"
             "Prepare 1 to 3 personalized email drafts based strictly on the task, observed research records, "
@@ -1098,7 +1139,10 @@ def recommend_and_generate_email_drafts(
             "- ONLY use `recipient_email` values present in `verified_observed_emails`.\n"
             "- NEVER invent or guess an email address! If no verified email exists in `verified_observed_emails`, set `recipient_email` to \"\" and explain honestly in `selection_reason`.\n"
             + report_instruction
-            + "- Use `current_date` for any date instead of placeholders like `[Date]`.\n"
+            +             "- Write the greeting as 'Hello,' or 'Dear Sir/Madam,'. NEVER use placeholders like [Recipient's Name], [Name], [Your Name], [Date] or [Company].\n"
+            "- Use `current_date` if a date is needed.\n"
+            "- Do NOT add short names, initials or abbreviations of the website or college that are not in `report_title` or `extracted_records`.\n"
+            "- Sign the body with `sender_name`.\n"
             "- Keep the tone professional, polite, and concise.\n"
             "- NEVER fabricate user degrees, resumes, companies worked at, or fake achievements; use only `sender_name` and `user_context`.\n"
             "Respond ONLY with valid JSON:\n"
@@ -1111,7 +1155,9 @@ def recommend_and_generate_email_drafts(
             "STRICT RULES:\n"
             "- Set `recipient_email` to the email address from `verified_observed_emails` (or \"\" if none provided).\n"
             "- Write a clear, concise Subject line and a polite, realistic email body signed with `sender_name` (and relevant preferences from `user_context` if applicable).\n"
-            "- Use `current_date` for any date instead of placeholders like `[Date]`.\n"
+            "- Write the greeting as 'Hello,' or 'Dear Sir/Madam,'. NEVER use placeholders like [Recipient's Name], [Name], [Your Name], [Date] or [Company].\n"
+            "- Use `current_date` if a date is needed.\n"
+            "- Do NOT mention an attached file (no report is attached).\n"
             "- Keep the tone professional, polite, and concise.\n"
             "- NEVER mention websites or research when the user simply asked to write/send an email.\n"
             "- Set `company_name` to a short label describing the email topic (e.g. 'Leave Request' or recipient organization if known) and `selection_reason` briefly explaining why this recipient was selected.\n"
@@ -1126,6 +1172,7 @@ def recommend_and_generate_email_drafts(
             "user_context": [m.get("memory", "") for m in (user_memories or [])],
             "verified_observed_emails": verified_emails,
             "attached_excel_report": attachment_filename or "",
+            "report_title": report_title or "",
             "extracted_records": extracted_records[:10],
         },
         ensure_ascii=False,
@@ -1161,14 +1208,33 @@ def recommend_and_generate_email_drafts(
         else:
             reason = "No verified contact email address was found on the researched web pages; please enter a recipient email before sending."
         if is_research_email:
-            fallback_company = "Researched Organization"
-            fallback_subject = f"Inquiry regarding: {task_description[:90]}"
-            fallback_body = (
-                f"Hello,\n\n"
-                f"I am reaching out regarding {task_description}.\n"
-                f"I reviewed your publicly available page information and would appreciate sharing next steps.\n\n"
-                f"Best regards,\n{sender_name}"
-            )
+            if attachment_filename:
+                report_label = (report_title or "Requested Report").strip()
+                fallback_company = report_label[:60]
+                fallback_subject = f"{report_label} - Excel Report Attached"
+                columns: list[str] = []
+                for rec in extracted_records:
+                    for key in rec.keys():
+                        key_text = str(key)
+                        if key_text.lower() not in {"source_url", "row_number"} and key_text not in columns:
+                            columns.append(key_text)
+                    if columns:
+                        break
+                fallback_body = (
+                    f"Dear Sir/Madam,\n\n"
+                    f"Please find attached the Excel report '{attachment_filename}' for {report_label}.\n"
+                    + (f"The report has these fields: {', '.join(columns[:10])}.\n" if columns else "")
+                    + f"\nBest regards,\n{sender_name}"
+                )
+            else:
+                fallback_company = "Request Summary"
+                fallback_subject = f"Regarding: {task_description[:80]}"
+                fallback_body = (
+                    f"Dear Sir/Madam,\n\n"
+                    f"I am writing regarding the following request: {task_description}.\n"
+                    f"Please share the details I asked for.\n\n"
+                    f"Best regards,\n{sender_name}"
+                )
         else:
             fallback_company = "Direct Email"
             fallback_subject = (
@@ -1220,6 +1286,11 @@ def recommend_and_generate_email_drafts(
             )
             final_reason = f"{item.selection_reason} {extra}".strip()
 
+        draft_subject = _clean_email_placeholders(item.subject, sender_name)
+        draft_body = _clean_email_placeholders(item.body, sender_name)
+        if attachment_filename and report_title:
+            # Keep the subject equal to the report title so it always matches the file.
+            draft_subject = report_title
         draft = create_email_draft(
             db,
             user_id=user_id,
@@ -1228,8 +1299,8 @@ def recommend_and_generate_email_drafts(
             recipient_email=final_recipient,
             cc_emails="",
             bcc_emails="",
-            subject=item.subject,
-            body=item.body,
+            subject=draft_subject,
+            body=draft_body,
             selection_reason=final_reason,
             source_url=item.source_url,
         )

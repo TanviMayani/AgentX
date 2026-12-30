@@ -9,12 +9,14 @@ dependencies, browser/Excel/approval flags), memory priority rules, and
 bounded replanning support.
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
 from typing import Any, TypedDict
 
+import httpx
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
@@ -99,6 +101,72 @@ def ensure_ollama_config() -> tuple[str, str]:
             "OLLAMA_MODEL is not set. Add it to backend/.env before running the planner."
         )
     return base_url.rstrip("/"), model_name
+
+
+_PLAN_STEP_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "step_number": {"type": "integer"},
+        "description": {"type": "string"},
+        "depends_on": {"type": "array", "items": {"type": "integer"}},
+        "requires_browser": {"type": "boolean"},
+        "requires_excel": {"type": "boolean"},
+        "requires_approval": {"type": "boolean"},
+    },
+    "required": ["step_number", "description"],
+}
+
+_PLAN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "goal_summary": {"type": "string"},
+        "required_output": {"type": "string"},
+        "requires_browser": {"type": "boolean"},
+        "requires_excel": {"type": "boolean"},
+        "requires_approval": {"type": "boolean"},
+        "steps": {"type": "array", "items": _PLAN_STEP_JSON_SCHEMA},
+    },
+    "required": ["goal_summary", "required_output", "steps"],
+}
+
+_REPLAN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reason": {"type": "string"},
+        "alternative_urls": {"type": "array", "items": {"type": "string"}},
+        "revised_steps": {"type": "array", "items": _PLAN_STEP_JSON_SCHEMA},
+    },
+    "required": ["reason", "alternative_urls", "revised_steps"],
+}
+
+
+def _invoke_structured_json(
+    system_prompt: str,
+    user_prompt: str,
+    schema: dict[str, Any],
+    max_tokens: int = 700,
+) -> str:
+    """Call Ollama with a JSON schema so the planner reply is always valid JSON."""
+    base_url, model_name = ensure_ollama_config()
+    payload = {
+        "model": model_name,
+        "stream": False,
+        "format": schema,
+        "options": {
+            "temperature": 0.2,
+            "num_predict": max_tokens,
+            "num_ctx": 4096,
+        },
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    with httpx.Client(timeout=180.0) as client:
+        resp = client.post(f"{base_url}/api/chat", json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    return str((data.get("message") or {}).get("content") or "")
 
 
 def _strip_code_fences(text: str) -> str:
@@ -249,6 +317,24 @@ def _parse_plan_response(
     return meta, subtasks
 
 
+PLAN_CACHE_LIMIT = 32
+_PLAN_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _plan_cache_key(state: AgentState) -> str:
+    raw = json.dumps(
+        {
+            "task": state.get("task_summary") or state.get("task") or "",
+            "user_memories": state.get("user_memories") or [],
+            "conversation_context": state.get("conversation_context") or [],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def understand_task(state: AgentState) -> dict[str, Any]:
     """Node 1: Validate and normalize the user's task description."""
     raw_task = state.get("task", "")
@@ -278,12 +364,11 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
 
     logger.info("Planner started using model '%s'.", model_name)
 
-    llm = ChatOllama(
-        model=model_name,
-        base_url=base_url,
-        temperature=0.2,
-        format="json",
-    )
+    cache_key = _plan_cache_key(state)
+    cached = _PLAN_CACHE.get(cache_key)
+    if cached is not None:
+        logger.info("Planner cache hit; reusing previous plan.")
+        return json.loads(json.dumps(cached))
 
     system_prompt = (
         "You are AgentX Planner, a senior autonomous research planner.\n"
@@ -309,6 +394,11 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
         "Rules:\n"
         "- Generate steps that match the complexity of THIS task (3 to 9 steps).\n"
         "- Write each step description as one short, concrete action that starts with a verb.\n"
+        "- FOLLOW THE USER'S EXACT WORDS. Use the page, menu, table and option names the user wrote. "
+        "If the user names a page or table (for example 'dashboard' and 'pending assignments table'), "
+        "the plan must open exactly that page and extract exactly that table. NEVER replace it with a different "
+        "menu item, page or option that the user did not mention.\n"
+        "- Do not add exploration steps for pages the user did not ask for.\n"
         "- Keep the user's exact requested count and output format in `required_output` (for example, 'Top 3 highest-paying medical jobs and an Excel report').\n"
         "- Set `requires_excel=true` and include one report step with `requires_excel=true` only when the task asks for an Excel file, spreadsheet, or report output.\n"
         "- For research tasks include source identification, navigation/inspection, extraction/deduplication, count/completeness check, report generation (if requested), verification, and completion summary.\n"
@@ -338,17 +428,8 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
     else:
         user_prompt = f"Decompose and plan this task step by step:\n{task_text}"
 
-    response = llm.invoke(
-        [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ]
-    )
-
-    raw_content = (
-        response.content
-        if isinstance(response.content, str)
-        else str(response.content)
+    raw_content = _invoke_structured_json(
+        system_prompt, user_prompt, _PLAN_JSON_SCHEMA, 900
     )
     logger.info("Ollama response received (length=%d chars).", len(raw_content))
 
@@ -372,7 +453,7 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
         meta["requires_approval"],
     )
 
-    return {
+    result_state = {
         "task_summary": meta["goal_summary"],
         "required_output": meta["required_output"],
         "requires_browser": meta["requires_browser"],
@@ -382,6 +463,10 @@ def generate_plan(state: AgentState) -> dict[str, Any]:
         "subtasks": subtasks,
         "raw_response": raw_content,
     }
+    if len(_PLAN_CACHE) >= PLAN_CACHE_LIMIT:
+        _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
+    _PLAN_CACHE[cache_key] = result_state
+    return result_state
 
 
 def replan_execution_plan(
@@ -400,12 +485,6 @@ def replan_execution_plan(
     suggest alternative safe URLs and revised remaining subtasks.
     """
     base_url, model_name = ensure_ollama_config()
-    llm = ChatOllama(
-        model=model_name,
-        base_url=base_url,
-        temperature=0.2,
-        format="json",
-    )
 
     system_prompt = (
         "You are AgentX's Adaptive Replanner.\n"
@@ -443,16 +522,8 @@ def replan_execution_plan(
     )
 
     try:
-        response = llm.invoke(
-            [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_prompt),
-            ]
-        )
-        raw = (
-            response.content
-            if isinstance(response.content, str)
-            else str(response.content)
+        raw = _invoke_structured_json(
+            system_prompt, user_prompt, _REPLAN_JSON_SCHEMA, 600
         )
         parsed = ReplanOutputSchema.model_validate(json.loads(_strip_code_fences(raw)))
         revised = normalize_subtasks(

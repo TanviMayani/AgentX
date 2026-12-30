@@ -103,9 +103,25 @@ Playwright MCP tools are split into two allowlists in `backend/mcp_service.py`:
 - `browser_navigate`, `browser_snapshot`, `browser_navigate_back`, `browser_press_key` (scroll keys only), `browser_wait_for`, `browser_find`
 
 **Human-approval gated** (`APPROVAL_GATED_BROWSER_TOOLS`) — always require explicit user approval:
-- `browser_click`, `browser_hover`, `browser_select_option`, `browser_type` (blocked entirely for sensitive fields like passwords/tokens)
+- `browser_click`, `browser_hover`, `browser_select_option`, `browser_type` (sensitive fields like passwords require approval and are redacted from stored action arguments)
 
 Gmail is **not** an MCP tool — it uses Google OAuth 2.0 + Gmail REST API directly.
+
+## Login Tasks
+
+If the task text includes `username <value>`, `password <value>`, and optionally `role <your role>`, AgentX finds the login form on any website and proposes four approval steps: choose role, enter username, enter password, and click Login. Approve each on the Approvals page.
+
+Credentials are removed from the saved task text and stored encrypted (Fernet) in the `task_credentials` table. They are decrypted only at login execution time, hydrated right before typing, and redacted from approval arguments, tool output, checkpoints, logs, and conversation messages. The key comes from `AGENTX_CREDENTIAL_KEY` (fallback: `GMAIL_ENCRYPTION_KEY`).
+
+## Saved Login Sessions
+
+Playwright MCP loads cookies and local storage from a saved state file when it exists:
+
+```bash
+uv run python scripts/save_login.py https://example.com
+```
+
+Log in in the opened browser window, then press Enter. State is saved to `.browser-profile/auth.json` (gitignored, contains cookies, not passwords). Rerun the script when the session expires. Override the folder with `AGENTX_BROWSER_PROFILE_DIR`.
 
 ## Key API Endpoints
 

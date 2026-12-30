@@ -67,6 +67,31 @@ class Task(Base):
     )
 
 
+class TaskCredential(Base):
+    """Stores encrypted login credentials for a task, separate from its plain description."""
+
+    __tablename__ = "task_credentials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(
+        Integer,
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    encrypted_payload = Column(Text, nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class TaskStep(Base):
     """Represents an individual execution step within an AgentX task."""
 

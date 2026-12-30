@@ -30,7 +30,7 @@ import requests as http_requests
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
-from agent_models import EmailDraft, Report, Task, TaskApproval, TaskStep
+from agent_models import EmailDraft, Report, Task, TaskApproval, TaskCredential, TaskStep
 from agent_schemas import (
     ApprovalActionResponse,
     ApprovalDecisionRequest,
@@ -97,6 +97,10 @@ from services.conversation_service import (
     get_recent_conversation_context,
     list_conversations,
     send_message_and_generate_reply,
+)
+from services.credential_service import (
+    encrypt_credentials,
+    extract_and_redact_task_credentials,
 )
 from services.excel_service import generate_excel_report, resolve_report_file_path
 from services.document_service import (
@@ -654,11 +658,14 @@ def _live_task_plan(task: Task) -> list[TaskStepResponse] | None:
     if not ckpt or not isinstance(ckpt.checkpoint, dict):
         return None
     state = ckpt.checkpoint.get("channel_values") or {}
-    subtasks = list(state.get("subtasks") or [])
-    if not subtasks:
+    # Show the real executed steps (same list that becomes the final plan) so the
+    # progress count matches what was actually done, not only high-level subtasks.
+    executed = list(state.get("executed_steps") or [])
+    source_steps = executed or list(state.get("subtasks") or [])
+    if not source_steps:
         return None
     live_steps: list[TaskStepResponse] = []
-    for idx, st in enumerate(subtasks):
+    for idx, st in enumerate(source_steps):
         if not isinstance(st, dict):
             continue
         live_steps.append(
@@ -705,12 +712,24 @@ def create_agent_task(
     db: Session = Depends(get_db),
 ):
     """Submit a task, generate a structured plan via LangGraph + Ollama, and save to PostgreSQL."""
-    task_text = body.task.strip()
-    if not task_text:
+    raw_task_text = body.task.strip()
+    if not raw_task_text:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Task description cannot be empty.",
         )
+
+    task_creds, task_text = extract_and_redact_task_credentials(raw_task_text)
+    encrypted_creds: str | None = None
+    if task_creds:
+        try:
+            encrypted_creds = encrypt_credentials(task_creds)
+        except RuntimeError as exc:
+            logger.error("Credential encryption is not configured for task creation.")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            )
 
     logger.info("Task received from user_id=%s.", current_user.id)
 
@@ -737,6 +756,15 @@ def create_agent_task(
             status="planning",
         )
         db.add(db_task)
+        db.flush()
+        if encrypted_creds:
+            db.add(
+                TaskCredential(
+                    task_id=db_task.id,
+                    user_id=current_user.id,
+                    encrypted_payload=encrypted_creds,
+                )
+            )
         db.commit()
         db.refresh(db_task)
     except SQLAlchemyError as exc:
@@ -940,6 +968,10 @@ def delete_agent_task(
         ).delete(synchronize_session=False)
         db.query(LangGraphCheckpoint).filter(
             LangGraphCheckpoint.thread_id == thread_id
+        ).delete(synchronize_session=False)
+        db.query(TaskCredential).filter(
+            TaskCredential.task_id == task.id,
+            TaskCredential.user_id == current_user.id,
         ).delete(synchronize_session=False)
 
         db.delete(task)
@@ -1298,7 +1330,7 @@ def _persist_execution_result(
                     step_number=step["step_number"],
                     description=step["description"],
                     status=step["status"],
-                    result=step.get("result"),
+                    result=(str(step.get("result") or "")[:2000] or None),
                 )
             )
 
@@ -1450,13 +1482,18 @@ def execute_agent_task(
         max_pages,
     )
 
-    existing_plan_steps = [
-        {
-            "step_number": step.step_number,
-            "description": step.description,
-        }
-        for step in sorted(task.steps, key=lambda s: s.step_number)
-    ]
+    # Reuse saved plan steps only for the first run (task was just planned).
+    # After a run, task.steps holds that run's execution trace, so a fresh run
+    # must plan from the task text again instead of replaying old completed steps.
+    existing_plan_steps = []
+    if task.status == "planned":
+        existing_plan_steps = [
+            {
+                "step_number": step.step_number,
+                "description": step.description,
+            }
+            for step in sorted(task.steps, key=lambda s: s.step_number)
+        ]
 
     try:
         # Expire any stale pending approvals before starting a fresh execution run.
@@ -1466,6 +1503,27 @@ def execute_agent_task(
                 old_approval.status = "expired"
                 old_approval.decided_at = now
                 old_approval.decision_reason = "Superseded by a new execution run."
+        if task.status != "planned":
+            # Fresh run: drop old steps, reports, email drafts and checkpoint so
+            # the UI does not show results or approval cards from earlier runs.
+            for old_step in list(task.steps):
+                db.delete(old_step)
+            for old_report in list(task.reports):
+                try:
+                    resolve_report_file_path(
+                        task.user_id, old_report.relative_path
+                    ).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            db.query(Report).filter(
+                Report.task_id == task.id,
+                Report.user_id == current_user.id,
+            ).delete(synchronize_session=False)
+            db.query(EmailDraft).filter(
+                EmailDraft.task_id == task.id,
+                EmailDraft.user_id == current_user.id,
+            ).delete(synchronize_session=False)
+            postgres_checkpointer.clear_thread(get_task_thread_id(task.id))
         task.status = "running"
         db.commit()
     except SQLAlchemyError as exc:

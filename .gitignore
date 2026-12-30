@@ -62,6 +62,10 @@ Thumbs.db
 .playwright-mcp/
 playwright-report/
 test-results/
+.browser-profile/
+
+# AgentX failure dumps (runtime debug output)
+backend/artifacts/failures/
 
 # AgentX data
 uploaded_documents/

@@ -133,6 +133,25 @@ class PostgresCheckpointSaver(BaseCheckpointSaver):
             for row in rows
         ]
 
+    def clear_thread(self, thread_id: str) -> None:
+        """Delete all saved checkpoints and writes for one task thread."""
+        db = SessionLocal()
+        try:
+            for model in (
+                LangGraphCheckpointWrite,
+                LangGraphCheckpointBlob,
+                LangGraphCheckpoint,
+            ):
+                db.query(model).filter(model.thread_id == thread_id).delete(
+                    synchronize_session=False
+                )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("Could not clear checkpoint thread %s.", thread_id)
+        finally:
+            db.close()
+
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         thread_id: str = str(config["configurable"]["thread_id"])
         checkpoint_ns: str = str(config["configurable"].get("checkpoint_ns", ""))
@@ -212,6 +231,7 @@ class PostgresCheckpointSaver(BaseCheckpointSaver):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """List checkpoints with batched blob/write queries (no per-row DB session)."""
         db = SessionLocal()
         try:
             query = db.query(LangGraphCheckpoint)
@@ -233,26 +253,100 @@ class PostgresCheckpointSaver(BaseCheckpointSaver):
                 query = query.limit(limit)
 
             rows = query.all()
-        finally:
-            db.close()
+            if not rows:
+                return
 
-        for row in rows:
-            tup = self.get_tuple(
-                {
+            thread_ids = {row.thread_id for row in rows}
+            ns_values = {row.checkpoint_ns for row in rows}
+            checkpoint_ids = {row.checkpoint_id for row in rows}
+
+            write_rows = (
+                db.query(LangGraphCheckpointWrite)
+                .filter(
+                    LangGraphCheckpointWrite.thread_id.in_(thread_ids),
+                    LangGraphCheckpointWrite.checkpoint_ns.in_(ns_values),
+                    LangGraphCheckpointWrite.checkpoint_id.in_(checkpoint_ids),
+                )
+                .order_by(LangGraphCheckpointWrite.idx.asc())
+                .all()
+            )
+            writes_by_checkpoint: dict[tuple[str, str, str], list[tuple[str, str, Any]]] = {}
+            for wr in write_rows:
+                key = (wr.thread_id, wr.checkpoint_ns, wr.checkpoint_id)
+                writes_by_checkpoint.setdefault(key, []).append(
+                    (
+                        wr.task_id,
+                        wr.channel,
+                        self.serde.loads_typed((wr.write_type, wr.write_data)),
+                    )
+                )
+
+            blob_rows = (
+                db.query(LangGraphCheckpointBlob)
+                .filter(
+                    LangGraphCheckpointBlob.thread_id.in_(thread_ids),
+                    LangGraphCheckpointBlob.checkpoint_ns.in_(ns_values),
+                )
+                .all()
+            )
+            blobs_by_thread: dict[tuple[str, str], dict[tuple[str, str], Any]] = {}
+            for br in blob_rows:
+                blobs_by_thread.setdefault((br.thread_id, br.checkpoint_ns), {})[
+                    (br.channel, br.version)
+                ] = br
+
+            tuples: list[CheckpointTuple] = []
+            for row in rows:
+                checkpoint = self.serde.loads_typed(
+                    (row.checkpoint_type, row.checkpoint_data)
+                )
+                metadata = self.serde.loads_typed(
+                    (row.metadata_type, row.metadata_data)
+                )
+                blob_map = blobs_by_thread.get((row.thread_id, row.checkpoint_ns), {})
+                channel_values: dict[str, Any] = {}
+                for channel, version in (checkpoint.get("channel_versions") or {}).items():
+                    br = blob_map.get((channel, str(version)))
+                    if br is not None and br.blob_type != "empty":
+                        channel_values[channel] = self.serde.loads_typed(
+                            (br.blob_type, br.blob_data)
+                        )
+                resolved_config: RunnableConfig = {
                     "configurable": {
                         "thread_id": row.thread_id,
                         "checkpoint_ns": row.checkpoint_ns,
                         "checkpoint_id": row.checkpoint_id,
                     }
                 }
-            )
-            if tup is None:
-                continue
-            if filter and not all(
-                tup.metadata.get(k) == v for k, v in filter.items()
-            ):
-                continue
-            yield tup
+                parent_config: RunnableConfig | None = (
+                    {
+                        "configurable": {
+                            "thread_id": row.thread_id,
+                            "checkpoint_ns": row.checkpoint_ns,
+                            "checkpoint_id": row.parent_checkpoint_id,
+                        }
+                    }
+                    if row.parent_checkpoint_id
+                    else None
+                )
+                tup = CheckpointTuple(
+                    config=resolved_config,
+                    checkpoint={**checkpoint, "channel_values": channel_values},
+                    metadata=metadata,
+                    parent_config=parent_config,
+                    pending_writes=writes_by_checkpoint.get(
+                        (row.thread_id, row.checkpoint_ns, row.checkpoint_id), []
+                    ),
+                )
+                if filter and not all(
+                    tup.metadata.get(k) == v for k, v in filter.items()
+                ):
+                    continue
+                tuples.append(tup)
+        finally:
+            db.close()
+
+        yield from tuples
 
     def put(
         self,
@@ -331,22 +425,21 @@ class PostgresCheckpointSaver(BaseCheckpointSaver):
 
         db = SessionLocal()
         try:
+            existing_idxs = {
+                row[0]
+                for row in db.query(LangGraphCheckpointWrite.idx)
+                .filter(
+                    LangGraphCheckpointWrite.thread_id == thread_id,
+                    LangGraphCheckpointWrite.checkpoint_ns == checkpoint_ns,
+                    LangGraphCheckpointWrite.checkpoint_id == checkpoint_id,
+                    LangGraphCheckpointWrite.task_id == str(task_id),
+                )
+                .all()
+            }
             for idx, (channel, value) in enumerate(writes):
                 mapped_idx = WRITES_IDX_MAP.get(channel, idx)
-                if mapped_idx >= 0:
-                    existing = (
-                        db.query(LangGraphCheckpointWrite)
-                        .filter(
-                            LangGraphCheckpointWrite.thread_id == thread_id,
-                            LangGraphCheckpointWrite.checkpoint_ns == checkpoint_ns,
-                            LangGraphCheckpointWrite.checkpoint_id == checkpoint_id,
-                            LangGraphCheckpointWrite.task_id == str(task_id),
-                            LangGraphCheckpointWrite.idx == mapped_idx,
-                        )
-                        .first()
-                    )
-                    if existing is not None:
-                        continue
+                if mapped_idx >= 0 and mapped_idx in existing_idxs:
+                    continue
 
                 write_type, write_data = self.serde.dumps_typed(value)
                 db.merge(

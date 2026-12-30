@@ -241,6 +241,7 @@ def select_relevant_search_results(
             base_url=base_url,
             temperature=0.1,
             format="json",
+            num_predict=400,
         )
         system_prompt = (
             "You are AgentX's Search Result Selector.\n"

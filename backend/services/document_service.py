@@ -232,7 +232,7 @@ def summarize_document_content(
 
     try:
         base_url, model_name = ensure_ollama_config()
-        llm = ChatOllama(model=model_name, base_url=base_url, temperature=0.1)
+        llm = ChatOllama(model=model_name, base_url=base_url, temperature=0.1, num_predict=512)
         prompt = json.dumps(
             {
                 "filename": filename,
@@ -352,7 +352,7 @@ def answer_document_question(
 ) -> str:
     """Answer a user question grounded strictly in the uploaded document text."""
     base_url, model_name = ensure_ollama_config()
-    llm = ChatOllama(model=model_name, base_url=base_url, temperature=0.1)
+    llm = ChatOllama(model=model_name, base_url=base_url, temperature=0.1, num_predict=768)
 
     payload = json.dumps(
         {

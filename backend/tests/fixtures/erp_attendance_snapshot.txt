@@ -1,0 +1,17 @@
+### Page Structure
+{"url": "https://erp.example.edu/attendance", "title": "Attendance"}
+
+### Visible Page Tables (exact page data)
+[Table 1 #attendance]
+Roll No | Student Name | Subject | Attendance %
+101 | Asha Patel | Mathematics | 92
+102 | Ravi Shah | Physics | 78
+103 | Meera Joshi | Chemistry | 85
+
+### Snapshot
+```yaml
+- generic [ref=e1]:
+  - heading "Attendance" [ref=e2]
+  - table [ref=e3]:
+    - row "Roll No Student Name Subject Attendance %" [ref=e4]
+```

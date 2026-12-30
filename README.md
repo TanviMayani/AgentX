@@ -82,9 +82,34 @@ Playwright MCP tools are connected via `@playwright/mcp` and split into two allo
 - `browser_navigate`, `browser_snapshot`, `browser_navigate_back`, `browser_press_key` (scroll keys only), `browser_wait_for`, `browser_find`
 
 **Human-approval gated** (`APPROVAL_GATED_BROWSER_TOOLS`) — always require explicit user approval:
-- `browser_click`, `browser_hover`, `browser_select_option`, `browser_type` (blocked entirely for sensitive fields like passwords/tokens)
+- `browser_click`, `browser_hover`, `browser_select_option`, `browser_type` (sensitive fields like passwords require approval and are redacted from stored action arguments)
 
 Gmail is **not** an MCP tool — it uses Google OAuth 2.0 + Gmail REST API directly.
+
+## Login Tasks
+
+**Option A: Credentials in the task (approved step by step)**
+
+Write the credentials in the task, for example:
+
+> Go to https://example.com. Username demo, password yourpassword, role student. Extract my account details.
+
+AgentX detects the login page, then pauses at each sensitive step: select role, enter username, enter password, click Login. Approve each step on the Approvals page.
+
+How credentials are protected: at task creation, username and password values are removed from the task text and saved as an encrypted Fernet token in the `task_credentials` table (not in the task description, steps, logs, or checkpoints). The backend decrypts them only at login execution time. Password values are also redacted from approval arguments, browser tool output, and conversation messages. The encryption key uses `AGENTX_CREDENTIAL_KEY` if set, otherwise `GMAIL_ENCRYPTION_KEY`.
+
+**Option B: Saved login session (no password in task)**
+
+Log in once manually and save the browser session:
+
+```bash
+cd backend
+uv run python scripts/save_login.py https://example.com
+```
+
+A browser window opens. Log in normally, then press Enter in the terminal. AgentX saves cookies and local storage to `backend/.browser-profile/auth.json` and loads them in later browser tasks. Passwords are never stored. The file is gitignored; keep it private and rerun the script when the session expires.
+
+Set `AGENTX_BROWSER_PROFILE_DIR` to use a different folder.
 
 ## Prerequisites
 

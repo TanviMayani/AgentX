@@ -12,13 +12,22 @@ import logging
 import re
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.planner import ensure_ollama_config
-from services.excel_service import ExcelReportInput, MAX_COLUMNS, MAX_ROWS
-from services.research_helper import deduplicate_records
+from services.excel_service import (
+    ExcelReportInput,
+    MAX_COLUMNS,
+    MAX_ROWS,
+    sanitize_sheet_name,
+)
+from services.research_helper import (
+    deduplicate_records,
+    extract_urls_from_text,
+    limit_records_to_requested_count,
+    normalize_url,
+)
 
 logger = logging.getLogger("google-login-api.report-extractor")
 
@@ -44,6 +53,100 @@ def is_excel_report_requested(task_description: str) -> bool:
     return bool(EXCEL_REQUEST_RE.search(task_description or ""))
 
 
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+TITLE_ACTION_RE = re.compile(
+    r"\b(extract|collect|get|fetch|list|find|show|prepare|create|generate|download|search|open|check|browse|scrape|read)\b",
+    re.IGNORECASE,
+)
+TITLE_REPORT_TAIL_RE = re.compile(
+    r"\b(?:and\s+)?(?:make|create|generate|prepare|save|export|download)\b[^.\n]*?"
+    r"\b(excel|xlsx|spreadsheet|report|file|sheet)\b[^.\n]*$",
+    re.IGNORECASE,
+)
+TITLE_TAIL_RE = re.compile(
+    r"\b(and\s+)?(make|create|generate|prepare|save|export|download)?\s*"
+    r"(an?\s+)?(excel|xlsx|spreadsheet|workbook)?\s*(file|report|sheet)?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+TITLE_KEEP_LOWER = {"a", "an", "the", "and", "or", "of", "in", "on", "for", "to", "at", "by"}
+
+
+def _title_case(text: str) -> str:
+    words: list[str] = []
+    for index, word in enumerate(text.split()):
+        parts = []
+        for part in word.split("-"):
+            if not part:
+                continue
+            if index > 0 and part.lower() in TITLE_KEEP_LOWER:
+                parts.append(part.lower())
+            else:
+                parts.append(part[:1].upper() + part[1:].lower())
+        words.append("-".join(parts))
+    return " ".join(w for w in words if w)
+
+
+def clean_report_title(task_description: str, fallback: str = "AgentX Report") -> str:
+    """Build a short, client-friendly report title from the raw task text."""
+    text = URL_RE.sub(" ", task_description or "").replace("[REDACTED]", " ")
+    text = re.sub(r"\bgo\s+to\s*,?\s*", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+,|,\s*,", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    clause = ""
+    for sentence in reversed(sentences):
+        match = TITLE_ACTION_RE.search(sentence)
+        if match:
+            clause = sentence[match.end():].strip(" :;-,")
+            break
+    if not clause:
+        clause = sentences[-1] if sentences else text
+    clause = clause.strip(" .,:;-")
+    clause = TITLE_REPORT_TAIL_RE.sub("", clause).strip(" .,:;-")
+    clause = TITLE_TAIL_RE.sub("", clause).strip(" .,:;-")
+    clause = re.sub(
+        r"^(?:for|of|about|on|from|my|the|all|me|our)\s+", "", clause, flags=re.IGNORECASE
+    ).strip()
+    clause = re.sub(r"\s+", " ", clause).strip()
+    if not clause or len(clause) < 3:
+        return fallback
+    title = _title_case(clause[:90].strip())
+    if "report" not in title.lower():
+        title = f"{title} Report"
+    suffix = _period_suffix(task_description)
+    if suffix and suffix.lower() not in title.lower():
+        title = f"{title} - {suffix}"
+    return title[:120]
+
+
+PERIOD_TITLE_RE = re.compile(
+    r"\b(sem(?:ester)?|yr|year|month)\s*\.?\s*[-#:]?\s*(\d{1,2})\b"
+    r"|\b(\d{1,2})(?:st|nd|rd|th)?\s+(sem(?:ester)?|yr|year|month)\b",
+    re.IGNORECASE,
+)
+PERIOD_LABELS = {"sem": "Semester", "semester": "Semester", "yr": "Year", "year": "Year", "month": "Month"}
+
+
+def _period_suffix(task_description: str) -> str:
+    """Return a short period label like 'Semester 6' when the task asks for one."""
+    match = PERIOD_TITLE_RE.search(task_description or "")
+    if not match:
+        return ""
+    if match.group(1):
+        word, number = match.group(1), match.group(2)
+    else:
+        number, word = match.group(3), match.group(4)
+    return f"{PERIOD_LABELS[word.lower()]} {number}"
+
+
+def _clean_sheet_name(title: str) -> str:
+    base = re.sub(r"\s+report$", "", title.strip(), flags=re.IGNORECASE) or title
+    try:
+        return sanitize_sheet_name(base)
+    except Exception:
+        return sanitize_sheet_name(title)
+
+
 def _strip_code_fences(text: str) -> str:
     """Remove optional Markdown code fences from LLM JSON responses."""
     cleaned = text.strip()
@@ -60,6 +163,156 @@ def _format_header_label(raw_key: str) -> str:
     return raw_key.replace("_", " ").strip().title()
 
 
+REPORT_TASK_STOPWORDS = {
+    "extract", "make", "excel", "file", "report", "open", "page", "click",
+    "after", "login", "with", "from", "this", "that", "your", "then", "into",
+    "have", "will", "should", "using", "about", "more", "details", "info",
+    "information", "data", "role", "username", "password", "user", "give",
+    "send", "create", "save", "google", "email", "mail", "college", "website", "site",
+    "student", "redacted", "https", "http",
+}
+
+
+def _task_keywords(task_description: str) -> set[str]:
+    text = task_description or ""
+    words = re.findall(r"[a-z]{4,}", text.lower())
+    # Website host words (for example 'ppsu' from erp.ppsu.ac.in) are not table
+    # keywords; they appear in every row/email and must not pick a table.
+    host_words: set[str] = set()
+    for url in extract_urls_from_text(text):
+        host = re.sub(r"^[a-z]+://", "", url.strip().lower()).split("/")[0]
+        host_words.update(re.findall(r"[a-z]{2,}", host))
+    return {
+        w
+        for w in words
+        if w not in REPORT_TASK_STOPWORDS and w not in host_words
+    }
+
+
+CROSS_PAGE_TASK_RE = re.compile(
+    r"\b(research|compare|comparison|versus|vs\.?|find|top\s+\d+|best|cheapest|list\s+of"
+    r"|multiple|several|all\s+(?:websites|sites|pages)|each\s+(?:website|site|page|college|company)"
+    r"|search|collect)\b",
+    re.IGNORECASE,
+)
+
+
+def _wants_multiple_sources(task_description: str) -> bool:
+    """Return True when the task asks to combine data from more than one page/site."""
+    text = task_description or ""
+    if len(extract_urls_from_text(text)) > 1:
+        return True
+    return bool(CROSS_PAGE_TASK_RE.search(text))
+
+
+def _select_primary_source_records(
+    task_description: str,
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Keep rows from one page/table only, unless the task really asks to merge pages.
+
+    A table extraction task (for example 'extract the attendance table') must not
+    mix rows from another page that happened to be visited before. Choose the page
+    with the most data rows; ties go to the page that matches the task keywords.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    last_index: dict[str, int] = {}
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        source = str(rec.get("source_url") or rec.get("Source URL") or "").strip()
+        key = normalize_url(source) or (source.lower() if source else "")
+        groups.setdefault(key, []).append(rec)
+        last_index[key] = index
+    if len(groups) <= 1:
+        return records
+    if _wants_multiple_sources(task_description):
+        return records
+
+    # Prefer the page whose URL/headers match the task keywords. If several pages
+    # match equally, the page with the most data rows wins, and then the page
+    # captured last (the agent navigated there to fulfill the task).
+    keywords = _task_keywords(task_description)
+
+    def _page_match_score(key: str, recs: list[dict[str, Any]]) -> int:
+        header_text = " ".join(
+            str(k).lower()
+            for rec in recs[:5]
+            for k in rec.keys()
+            if str(k).lower() not in ("source_url", "contact_email")
+        )
+        url_text = key.lower()
+        header_hits = sum(1 for w in keywords if w in header_text)
+        url_hits = sum(1 for w in keywords if w in url_text)
+        return header_hits * 3 + url_hits
+
+    best_key = max(
+        groups.keys(),
+        key=lambda k: (
+            _page_match_score(k, groups[k]),
+            len(groups[k]),
+            last_index[k],
+        ),
+    )
+    best = groups[best_key]
+    logger.info(
+        "Report uses rows from one source page only (%d of %d record(s)) to avoid mixed tables.",
+        len(best),
+        len(records),
+    )
+    return best
+
+
+def _select_best_schema_records(
+    task_description: str,
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """When records use different column sets, keep the set that best fits the task."""
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        keys = tuple(sorted(k for k in rec.keys() if k.lower() != "source_url"))
+        if not keys:
+            continue
+        groups.setdefault(keys, []).append(rec)
+    if len(groups) <= 1:
+        return records
+    keywords = _task_keywords(task_description)
+    best_records: list[dict[str, Any]] | None = None
+    best_score: tuple[int, int] = (-1, -1)
+    def _matches(word: str, text: str) -> bool:
+        lowered = text.lower()
+        if word in lowered:
+            return True
+        if len(word) < 4:
+            return False
+        prefix = word[:5]
+        for token in re.findall(r"[a-z]{4,}", lowered):
+            if token.startswith(prefix) or prefix.startswith(token[:5]):
+                return True
+        return False
+
+    for keys, recs in groups.items():
+        header_hits = sum(
+            1 for k in keys if any(_matches(w, str(k)) for w in keywords)
+        )
+        value_hits = 0
+        for rec in recs[:25]:
+            text = " ".join(
+                str(v) for k, v in rec.items() if k.lower() != "source_url"
+            )
+            value_hits += sum(1 for w in keywords if _matches(w, text))
+        score = (header_hits * 3 + value_hits, len(recs))
+        if score >= best_score:
+            best_score = score
+            best_records = recs
+    if best_records is None or best_score[0] <= 0:
+        return records
+    return best_records
+
+
 def build_report_from_records(
     task_description: str,
     records: list[dict[str, Any]],
@@ -73,6 +326,9 @@ def build_report_from_records(
     cleaned = deduplicate_records(records)
     if not cleaned:
         return None, "No non-empty extracted records were available for the Excel report."
+    cleaned = _select_primary_source_records(task_description, cleaned)
+    cleaned = _select_best_schema_records(task_description, cleaned)
+    cleaned = limit_records_to_requested_count(task_description, cleaned)
 
     ordered_keys: list[str] = []
     for rec in cleaned:
@@ -95,11 +351,11 @@ def build_report_from_records(
     for rec in cleaned[:MAX_ROWS]:
         rows.append([rec.get(k, "") for k in ordered_keys])
 
-    title = " ".join((task_description or "AgentX Research Report").split()).strip()[:180]
+    title = clean_report_title(task_description)
     try:
         excel_input = ExcelReportInput(
-            title=title or "AgentX Research Report",
-            sheet_name="Research Results",
+            title=title,
+            sheet_name=_clean_sheet_name(title),
             headers=headers,
             rows=rows,
         )
@@ -151,12 +407,6 @@ def extract_structured_report_data(
         )
 
     base_url, model_name = ensure_ollama_config()
-    llm = ChatOllama(
-        model=model_name,
-        base_url=base_url,
-        temperature=0.1,
-        format="json",
-    )
 
     system_prompt = (
         "You are AgentX's structured data extractor.\n"
@@ -190,17 +440,36 @@ def extract_structured_report_data(
     )
 
     logger.info("Extracting structured Excel report data using '%s'.", model_name)
-    response = llm.invoke(
-        [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ]
-    )
-    raw_text = (
-        response.content
-        if isinstance(response.content, str)
-        else str(response.content)
-    )
+    report_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "has_sufficient_data": {"type": "boolean"},
+            "insufficient_reason": {"type": "string"},
+            "report_title": {"type": "string"},
+            "sheet_name": {"type": "string"},
+            "headers": {"type": "array", "items": {"type": "string"}},
+            "rows": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "required": ["has_sufficient_data", "headers", "rows"],
+    }
+    payload = {
+        "model": model_name,
+        "stream": False,
+        "format": report_schema,
+        "options": {"temperature": 0.1, "num_predict": 1536},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    with httpx.Client(timeout=180.0) as client:
+        resp = client.post(f"{base_url}/api/chat", json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    raw_text = str((data.get("message") or {}).get("content") or "")
 
     try:
         parsed = ExtractedReportSchema.model_validate(
@@ -255,10 +524,21 @@ def extract_structured_report_data(
             seen_rows.add(sig)
             unique_rows.append(row)
 
+    llm_title = str(parsed.report_title or "").strip()
+    if (
+        not llm_title
+        or len(llm_title) > 90
+        or "http" in llm_title.lower()
+        or "[redacted]" in llm_title.lower()
+    ):
+        llm_title = clean_report_title(task_description)
+    llm_sheet = str(parsed.sheet_name or "").strip()
+    if not llm_sheet or len(llm_sheet) > 31:
+        llm_sheet = _clean_sheet_name(llm_title)
     try:
         excel_input = ExcelReportInput(
-            title=parsed.report_title,
-            sheet_name=parsed.sheet_name,
+            title=llm_title,
+            sheet_name=llm_sheet,
             headers=parsed.headers,
             rows=unique_rows,
         )

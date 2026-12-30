@@ -78,9 +78,11 @@ export default function ExecutionTimeline({
       stage: classifyStepStage(step),
       title: `Step ${step.step_number}: ${step.description}`,
       status: step.status,
-      detail:
-        formatStepResult(step.result) ||
-        (step.status === "pending" ? "Waiting to execute" : ""),
+      detail: (() => {
+        const formatted = formatStepResult(step.result) ||
+          (step.status === "pending" ? "Waiting to execute" : "");
+        return formatted.length > 300 ? formatted.slice(0, 300).trim() + "…" : formatted;
+      })(),
       timestamp: step.created_at,
     });
   }
@@ -135,6 +137,10 @@ export default function ExecutionTimeline({
 
   if (execution?.verification_reason) {
     const checks = execution.verification_checks || {};
+    const verificationPassed =
+      taskStatus === "completed" ||
+      taskStatus === "partial" ||
+      Boolean(execution.verified);
     events.push({
       id: "verification-audit",
       stage: "Verification",
@@ -143,13 +149,17 @@ export default function ExecutionTimeline({
           ? "Results verified against task objective"
           : taskStatus === "partial"
             ? "Partial completion verified"
-            : "Verification audit",
+            : verificationPassed
+              ? "Results verified against task objective"
+              : "Verification audit",
       status:
         taskStatus === "completed"
           ? "completed"
           : taskStatus === "partial"
             ? "partial"
-            : "failed",
+            : verificationPassed
+              ? "completed"
+              : "failed",
       detail: checks.excel_requested
         ? `${execution.verification_reason} (Excel readable: ${
             checks.excel_reopened_and_readable ? "Yes" : "No"

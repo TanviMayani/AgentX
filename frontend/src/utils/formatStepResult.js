@@ -13,9 +13,21 @@ export function formatStepResult(rawText) {
     text.includes("### Snapshot") ||
     text.includes(".playwright-mcp");
 
+  // Playwright MCP often returns a JSON object like {"url":...,"title":...}
+  // followed by a huge page snapshot/menu dump. Keep only the short summary.
+  const jsonSummary = text.match(/^\s*\{\s*"url"\s*:\s*"([^"]*)"\s*,\s*"title"\s*:\s*"([^"]*)"\s*\}/);
+  if (jsonSummary) {
+    const url = jsonSummary[1].trim();
+    const title = jsonSummary[2].trim();
+    if (title && url) return `${title} (${url})`;
+    if (url) return `Loaded ${url}`;
+    if (title) return title;
+  }
+
   if (!isPlaywrightDump) {
     // Strip stray Markdown heading markers cleanly while keeping useful text intact.
-    return text.replace(/^#{1,6}\s+/gm, "").trim();
+    const cleaned = text.replace(/^#{1,6}\s+/gm, "").trim();
+    return cleaned.length > 300 ? cleaned.slice(0, 300).trim() + "…" : cleaned;
   }
 
   const urlMatch = text.match(/Page URL:\s*(.+)/i);

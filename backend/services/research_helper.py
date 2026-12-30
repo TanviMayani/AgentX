@@ -26,9 +26,33 @@ RAW_URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+", re.IGNORECASE)
 SNAPSHOT_URL_RE = re.compile(r"-\s*/url:\s*(\S+)", re.IGNORECASE)
 SNAPSHOT_LINK_LABEL_RE = re.compile(r'link\s+"([^"]+)"', re.IGNORECASE)
 MULTI_PAGE_TASK_RE = re.compile(
-    r"\b(research|multi|websites?|pages?|links?|follow|pagination|next\s+page|compare|collect|find\s+\w+)\b",
+    r"\b(research|multi|websites?|pages?|links?|follow|pagination|next\s+page|compare|collect|find\s+\w+"
+    r"|top\s+\d+|best|cheapest|nearby|popular|list\s+of)\b",
     re.IGNORECASE,
 )
+
+
+REQUESTED_COUNT_RE = re.compile(
+    r"\b(?:top|best|first)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)(?!\d)"
+    r"|\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:top|best|first)\b",
+    re.IGNORECASE,
+)
+NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
+
+def requested_item_count(task_description: str) -> int | None:
+    """Return N when the task asks for 'top N', 'best N', 'N best', or 'first N'."""
+    match = REQUESTED_COUNT_RE.search(task_description or "")
+    if not match:
+        return None
+    raw = (match.group(1) or match.group(2) or "").lower()
+    count = int(raw) if raw.isdigit() else NUMBER_WORDS.get(raw)
+    if not count or count < 1:
+        return None
+    return min(count, 100)
 
 
 class PageExtractionSchema(BaseModel):
@@ -313,6 +337,17 @@ def _parse_money_value(value: Any) -> float | None:
     return amount
 
 
+def limit_records_to_requested_count(
+    task_description: str,
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Cut the record list to the count the task asks for ('top 5', '5 best', etc.)."""
+    count = requested_item_count(task_description)
+    if not count or len(records) <= count:
+        return records
+    return records[:count]
+
+
 def rank_records_by_salary(
     task_description: str,
     records: list[dict[str, Any]],
@@ -353,6 +388,63 @@ def rank_records_by_salary(
         return (0, -value, idx)
 
     return [rec for _, rec in sorted(indexed, key=sort_key)]
+
+
+_NUMERIC_VALUE_RE = re.compile(r"[\d.,%$₹ ]+")
+_RECORD_SKIP_KEYS = {
+    "source_url", "contact_email", "sr.", "sr", "sr no", "sr no.", "sr. no.",
+    "sr. no", "row_number", "row number",
+}
+
+
+def _value_in_text(compact_text: str, plain_text: str, value: str) -> bool:
+    """Return True when a value appears in the text (compact or as a whole token)."""
+    compact = "".join(str(value).lower().split())
+    if not compact:
+        return True
+    if len(compact) >= 4 and compact in compact_text:
+        return True
+    pattern = r"(?<![\w.])" + re.escape(str(value).strip().lower()) + r"(?![\w.])"
+    return bool(re.search(pattern, plain_text))
+
+
+def record_missing_lines(
+    answer: str,
+    records: list[dict[str, Any]],
+    max_rows: int = 40,
+) -> list[str]:
+    """Return '- Key: value; ...' lines for records whose data is not in the text."""
+    plain_text = " ".join(str(answer or "").lower().split())
+    compact_text = "".join(plain_text.split())
+    lines: list[str] = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        pairs: list[tuple[str, str]] = []
+        for key, value in record.items():
+            clean_key = " ".join(str(key).split()).strip()
+            if not clean_key or clean_key.lower() in _RECORD_SKIP_KEYS:
+                continue
+            val = " ".join(str(value).split()) if value is not None else ""
+            if not val or val.lower() == clean_key.lower():
+                continue
+            pairs.append((clean_key, val))
+        if not pairs:
+            continue
+        labels = [v for _, v in pairs if not _NUMERIC_VALUE_RE.fullmatch(v) and len("".join(v.split())) >= 3]
+        numbers = [v for _, v in pairs if _NUMERIC_VALUE_RE.fullmatch(v)]
+        if labels:
+            covered = any(_value_in_text(compact_text, plain_text, v) for v in labels) and (
+                not numbers or any(_value_in_text(compact_text, plain_text, v) for v in numbers)
+            )
+        else:
+            covered = all(_value_in_text(compact_text, plain_text, v) for _, v in pairs)
+        if covered:
+            continue
+        lines.append("- " + "; ".join(f"{k}: {v}" for k, v in pairs))
+        if len(lines) >= max_rows:
+            break
+    return lines
 
 
 def deduplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -421,6 +513,7 @@ def extract_page_records(
         base_url=base_url,
         temperature=0.1,
         format="json",
+        num_predict=2048,
     )
 
     norm_page_url = normalize_url(page_url) or page_url
@@ -441,6 +534,7 @@ def extract_page_records(
         "- If `preferred_schema_fields` is non-empty, reuse those exact column names so records align across pages.\n"
         "- Otherwise choose concise, clear field names that fit the task.\n"
         "- Extract ONLY real facts explicitly visible in the snapshot; ignore cookie notices, navigation menus, and ads.\n"
+        "- If the snapshot starts with a '### Visible Page Tables (exact page data)' section, use its rows as the primary data source and keep the table column names as field names.\n"
         "- If the page has a ranked table or numbered list (for example Rank | Specialty | Average), extract those rows in the exact order shown and copy the exact names and values. Do not skip higher ranks.\n"
         "- If the task asks for a specific number of items (for example 'top 3'), extract at most that many top-ranked rows in the page's own order.\n"
         "- Copy numbers exactly as shown, including currency symbols and commas.\n"
@@ -462,7 +556,7 @@ def extract_page_records(
             "task": task_description,
             "page_url": norm_page_url,
             "preferred_schema_fields": preferred_fields,
-            "snapshot": cleaned_snapshot[:7000],
+            "snapshot": cleaned_snapshot[:16000],
             "discovered_links": available_links,
             "records_collected_so_far": len(existing_records or []),
         },
