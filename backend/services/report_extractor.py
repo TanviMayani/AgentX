@@ -205,6 +205,145 @@ def _wants_multiple_sources(task_description: str) -> bool:
     return bool(CROSS_PAGE_TASK_RE.search(text))
 
 
+# --- Requested field list handling -----------------------------------------
+# When the task names the exact fields (for example "receiptnumber, date,
+# amount and semester" or "columns: name, price"), the Excel report must keep
+# only those fields. When the task does not name fields, all columns stay.
+
+FIELD_LIST_CUE_RE = re.compile(
+    r"\b(?:columns?|fields?)\s*(?:are|as|should\s+be|:|-|\u2014)?\s*([^.?!\n]+)"
+    r"|\b(?:with|having|containing|including)\s+(?:the\s+)?"
+    r"(?:(?:following|these|only)\s+)?"
+    r"(?:(?:fields?|columns?|details?|information)\s*[:\-]?\s*)?"
+    r"([^.?!\n]+)",
+    re.IGNORECASE,
+)
+FIELD_SEGMENT_STOP_RE = re.compile(
+    r"\b(?:and\s+)?(?:make|create|generate|prepare|save|export|download|send|mail|email|"
+    r"write|put|show|give|return|use|login|log\s+in|open|go\s+to|click|then|from|for\s+each)\b"
+    r"|\b(?:excel|xlsx|spreadsheet|workbook|report|file|sheet)\b",
+    re.IGNORECASE,
+)
+# Fallback cue for plain lists like "Extract name, price and rating".
+VERB_FIELD_LIST_CUE_RE = re.compile(
+    r"\b(?:extract|collect|scrape|grab|list|get|find|give|show|want|need)\s+"
+    r"(?:me\s+)?([^.?!\n]+)",
+    re.IGNORECASE,
+)
+FIELD_ITEM_FILLER = {
+    "the", "a", "an", "their", "its", "each", "all", "of", "this", "these",
+    "that", "those", "particular", "only", "every", "and", "with",
+}
+FIELD_ITEM_TRAILING = {
+    "fields", "field", "columns", "column", "details", "detail", "info",
+    "information", "data", "values", "value", "only", "etc",
+}
+FIELD_NON_DATA_WORDS = {
+    "username", "password", "role", "redacted", "login", "signin", "otp", "captcha",
+}
+
+
+def _compact_label(text: str) -> str:
+    compact = re.sub(r"[^a-z0-9]", "", str(text).lower())
+    if len(compact) > 3 and compact.endswith("s"):
+        compact = compact[:-1]
+    return compact
+
+
+def _field_match_score(field: str, column: str) -> int:
+    """Score how well a requested field name matches a column name (0 = no match)."""
+    a = _compact_label(field)
+    b = _compact_label(column)
+    if not a or not b:
+        return 0
+    if a == b:
+        return 3
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 4 and longer.startswith(shorter):
+        return 2
+    prefix = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        prefix += 1
+    if prefix >= 5 and prefix >= len(shorter) - 2:
+        return 2
+    return 0
+
+
+def _parse_items_from_segment(segment: str) -> list[str]:
+    stop = FIELD_SEGMENT_STOP_RE.search(segment)
+    if stop:
+        segment = segment[: stop.start()]
+    segment = segment.strip(" :;,-")
+    if not segment:
+        return []
+    raw_items = re.split(r",|;|\band\b|&|\||/", segment, flags=re.IGNORECASE)
+    items: list[str] = []
+    for raw in raw_items:
+        cleaned = re.sub(r"[^a-z0-9 _\-]", " ", raw.lower())
+        words = [
+            w for w in cleaned.split()
+            if w and w not in FIELD_ITEM_FILLER
+        ]
+        while words and words[-1] in FIELD_ITEM_TRAILING:
+            words.pop()
+        if not words or len(words) > 4:
+            continue
+        items.append(" ".join(words))
+    return items
+
+
+def _parse_requested_fields(task_description: str) -> list[str]:
+    """Return the explicit field names the task asks to report, if any."""
+    text = URL_RE.sub(" ", task_description or "").replace("[REDACTED]", " ")
+    text = re.sub(r"\S+@\S+", " ", text)
+    cue_patterns = (FIELD_LIST_CUE_RE, VERB_FIELD_LIST_CUE_RE)
+    for pattern in cue_patterns:
+        for match in pattern.finditer(text):
+            cue_text = match.group(0)
+            segment = next((g for g in match.groups() if g), "")
+            items = _parse_items_from_segment(segment)
+            if not items:
+                continue
+            joined_words = set(" ".join(items).split())
+            if joined_words & FIELD_NON_DATA_WORDS:
+                continue
+            if len(items) == 1 and not re.search(
+                r"\b(fields?|columns?)\b", cue_text, re.IGNORECASE
+            ):
+                continue
+            if pattern is VERB_FIELD_LIST_CUE_RE and len(items) < 2:
+                continue
+            return items
+    return []
+
+
+def _select_requested_column_indices(
+    task_description: str,
+    columns: list[str],
+) -> list[int] | None:
+    """Return indices of the named fields (in task order), or None to keep all."""
+    requested = _parse_requested_fields(task_description)
+    if not requested or not columns:
+        return None
+    selected: list[int] = []
+    for field in requested:
+        best_index, best_score = -1, 0
+        for index, column in enumerate(columns):
+            if index in selected:
+                continue
+            score = _field_match_score(field, column)
+            if score > best_score:
+                best_index, best_score = index, score
+        if best_index >= 0 and best_score >= 2:
+            selected.append(best_index)
+    if len(selected) < 2:
+        return None
+    return selected
+
+
+
 def _select_primary_source_records(
     task_description: str,
     records: list[dict[str, Any]],
@@ -337,14 +476,25 @@ def build_report_from_records(
                 ordered_keys.append(key)
 
     # Reserve the final column for Source URL so every row is traceable.
-    ordered_keys = ordered_keys[: max(1, MAX_COLUMNS - 1)]
+    all_keys = ordered_keys[: max(1, MAX_COLUMNS - 1)]
     if any("source_url" in rec or "Source URL" in rec for rec in cleaned):
         source_key = (
             "source_url"
             if any("source_url" in rec for rec in cleaned)
             else "Source URL"
         )
-        ordered_keys.append(source_key)
+        all_keys.append(source_key)
+
+    # If the task names specific fields, keep only those columns.
+    selected_indices = _select_requested_column_indices(task_description, all_keys)
+    if selected_indices:
+        ordered_keys = [all_keys[i] for i in selected_indices]
+        logger.info(
+            "Report columns limited to the requested fields: %s.",
+            ", ".join(ordered_keys),
+        )
+    else:
+        ordered_keys = all_keys
 
     headers = [_format_header_label(k) for k in ordered_keys]
     rows: list[list[Any]] = []
@@ -524,6 +674,19 @@ def extract_structured_report_data(
             seen_rows.add(sig)
             unique_rows.append(row)
 
+    llm_headers = list(parsed.headers)
+    selected_indices = _select_requested_column_indices(task_description, llm_headers)
+    if selected_indices:
+        llm_headers = [llm_headers[i] for i in selected_indices]
+        unique_rows = [
+            [row[i] if i < len(row) else "" for i in selected_indices]
+            for row in unique_rows
+        ]
+        logger.info(
+            "LLM report columns limited to the requested fields: %s.",
+            ", ".join(llm_headers),
+        )
+
     llm_title = str(parsed.report_title or "").strip()
     if (
         not llm_title
@@ -539,7 +702,7 @@ def extract_structured_report_data(
         excel_input = ExcelReportInput(
             title=llm_title,
             sheet_name=llm_sheet,
-            headers=parsed.headers,
+            headers=llm_headers,
             rows=unique_rows,
         )
     except ValidationError as exc:
